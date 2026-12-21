@@ -55,10 +55,34 @@ npm start
 
 如果 Render 服务已存在，在服务的 **Environment** 页面添加三个 GitHub 变量后重新部署。登录码模式建立的会话需要重新登录。新启用的 GitHub 账号会以各自的 GitHub 用户 ID 记录新的操作。
 
-Postgres 保存聊天、会话、需求、测试输出、已完成改动的补丁和审查记录。服务可以从原 Git 基线和已保存的补丁恢复工作区。Render 休眠仍会带来冷启动，正在运行的执行可能中断，本地 Codex 线程丢失后会建立新线程。此 Blueprint 可验证三人登录、群聊和需求记录；完整的云端 Codex 派工还需要有凭证且支持沙箱的执行环境，GitHub Actions 连接尚未接入。
+Postgres 保存聊天、会话、需求、测试输出、已完成改动的补丁和审查记录。Render 休眠仍会带来冷启动。配置下方的 GitHub Actions 执行器后，正在运行的云端任务可在 Render 重启后继续回传结果。
+
+### GitHub Actions 执行器
+
+1. 创建一个团队私有执行仓库，并将下列文件放在其默认分支。AInGroup 的公开仓库继续用于部署 Web 界面。
+
+   | AInGroup 中的文件 | 私有执行仓库中的路径 |
+   | --- | --- |
+   | `worker/aingroup-worker.yml` | `.github/workflows/aingroup-worker.yml` |
+   | `worker/bridge.mjs` | `worker/bridge.mjs` |
+   | `runner.mjs` | `runner.mjs` |
+   | `actions-runner.mjs` | `actions-runner.mjs` |
+
+2. 在私有仓库的 **Settings → Secrets and variables → Actions** 添加变量 `AINGROUP_WEB_URL`（Render 网址，末尾不加斜杠）和两个 secret。`OPENAI_API_KEY` 使用团队 OpenAI API 项目的密钥。`AINGROUP_WORKER_SECRET` 使用新生成的随机字符串，例如用 `node -e "console.log(require('node:crypto').randomBytes(32).toString('base64url'))"` 生成。任务和结果 artifacts 在私有仓库保留一天。
+3. 在 Render 服务的 **Environment** 中一次性添加以下三个变量，然后部署。凭证直接填入对应的秘密配置。
+
+   | 环境变量 | 值 |
+   | --- | --- |
+   | `AINGROUP_ACTIONS_REPO` | 私有执行仓库的 `owner/repo`。 |
+   | `AINGROUP_ACTIONS_TOKEN` | 此私有仓库专用的 GitHub fine-grained token，Repository permissions 中启用 **Actions → Read and write**。 |
+   | `AINGROUP_WORKER_SECRET` | 与私有仓库 Actions secret 里的值相同。 |
+
+4. Render 的 `/healthz` 会显示 `executor: github-actions`。在项目群新建示例 App 任务，确认需求、派 Codex 实现、运行测试并发起审查。执行记录会在任务详情显示 GitHub Actions 链接，差异和测试输出留在 AInGroup 中。审查使用已验证的补丁，成员可以附上已有的 PR。
+
+接入实际 App 时，在 Render 另设 `AINGROUP_TARGET_REPO` 和 `AINGROUP_TARGET_COMMIT`，分别填写目标仓库 `owner/repo` 和完整的 40 字符基线 SHA。新任务使用该基线。私有目标仓库在执行仓库再加 `AINGROUP_TARGET_READ_TOKEN`，只授予目标仓库的 **Contents → Read** 权限。可用 Actions 仓库变量 `AINGROUP_TEST_COMMAND` 定义测试命令的 JSON 数组，例如 `["node","--test"]`。测试如果依赖安装步骤，可配置由仓库维护者控制的脚本作为测试命令。每次运行都从固定基线和已保存补丁重建工作区，Codex 问答可以引用任务上下文，执行器不会推送代码或合并 PR。
 
 当前 MVP 采用单进程部署。本机试用可以使用 SQLite 和本地生成的登录码。Render Blueprint 使用 GitHub 登录与 Postgres。支持三个任务并行、同一任务内 Codex 问答续接、真实测试输出、共享审查记录和可选 PR 链接。推送和合并仍由成员在仓库流程中完成。
 
 ## 验证
 
-`npm test` 用三个独立会话验证实时群聊、并行派工、需求版本冲突、测试输出和审查记录。默认使用可重复的 Codex 子进程替身，Git 工作区和测试命令实际运行。设置 `AINGROUP_TEST_DATABASE_URL` 指向一个干净的测试 Postgres 数据库，可再验证重建服务和工作区后的恢复。使用本机已登录的 Codex 跑同一套流程时，设置 `$env:AINGROUP_TEST_REAL = '1'`。
+`npm test` 用三个独立会话验证实时群聊、并行派工、需求版本冲突、测试输出和审查记录。默认使用可重复的 Codex、GitHub OAuth 和 GitHub Actions 替身，Git 工作区与测试命令实际运行。设置 `AINGROUP_TEST_DATABASE_URL` 或 `AINGROUP_TEST_ACTIONS_DATABASE_URL` 指向各自独立的空 Postgres 数据库，可验证两条测试路径重启后的恢复。使用本机已登录的 Codex 跑原本的本地执行流程时，设置 `$env:AINGROUP_TEST_REAL = '1'`。

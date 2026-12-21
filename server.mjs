@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { makeRunner } from './runner.mjs';
 import { openStorage } from './storage.mjs';
 import { cookieValue, createGitHubAuth, githubFromEnv, loginPattern } from './github-auth.mjs';
+import { actionsFromEnv, digestPatch, makeActionsRunner, patchLimit, runPattern } from './actions-runner.mjs';
 
 const root = fileURLToPath(new URL('.', import.meta.url));
 const defaultData = resolve(process.env.AINGROUP_DATA || join(root, '.aingroup'));
@@ -50,21 +51,23 @@ function required(value, max, label) {
   return value.trim();
 }
 
-async function readBody(req) {
+async function readBody(req, limit = 32_000) {
   if (req.headers['content-type']?.split(';')[0] !== 'application/json') throw new RequestError(415, '请使用 JSON 请求。');
-  let body = '';
+  const chunks = [];
+  let size = 0;
   for await (const bytes of req) {
-    body += bytes;
-    if (body.length > 32_000) throw new RequestError(413, '请求太长。');
+    size += bytes.length;
+    if (size > limit) throw new RequestError(413, '请求太长。');
+    chunks.push(bytes);
   }
   try {
-    const value = JSON.parse(body);
+    const value = JSON.parse(Buffer.concat(chunks).toString('utf8'));
     if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error();
     return value;
   } catch { throw new RequestError(400, '请求格式错误。'); }
 }
 
-export async function start({ data = defaultData, host = '127.0.0.1', port = 4310, publicOrigin = process.env.AINGROUP_ORIGIN, databaseUrl = process.env.DATABASE_URL, githubConfig = githubFromEnv(), runnerOptions, runnerFactory = makeRunner } = {}) {
+export async function start({ data = defaultData, host = '127.0.0.1', port = 4310, publicOrigin = process.env.AINGROUP_ORIGIN, databaseUrl = process.env.DATABASE_URL, githubConfig = githubFromEnv(), actionsConfig = actionsFromEnv(), runnerOptions, runnerFactory = makeRunner } = {}) {
   const loopback = ['127.0.0.1', '::1', 'localhost'].includes(host);
   if (publicOrigin) {
     const parsed = new URL(publicOrigin);
@@ -73,6 +76,7 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
     throw new Error('云端监听需要配置 AINGROUP_ORIGIN。');
   }
   const github = githubConfig && createGitHubAuth(githubConfig);
+  const actions = actionsConfig && makeActionsRunner(actionsConfig);
   if (databaseUrl && !loopback && !github && !process.env.AINGROUP_MEMBERS) throw new Error('请为云端部署配置 GitHub 登录。');
   const protectedCookies = Boolean(github && publicOrigin);
   const sessionCookie = protectedCookies ? '__Host-aingroup' : 'aingroup';
@@ -112,8 +116,9 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
   function view() {
     return {
       revision: state.revision,
-      project: runner.label,
-      codexReady: runner.authReady,
+      project: actions?.target || runner.label,
+      codexReady: Boolean(actions || runner.authReady),
+      executor: actions ? 'github-actions' : runner.authReady ? 'local' : 'unconfigured',
       members: members.map(({ id, name, login, active }) => ({ id, name, login, active })),
       managedBy: github?.owner,
       messages: state.messages,
@@ -155,7 +160,7 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
 
   const checkpointFor = task => state.jobs.find(job => job.id === task.snapshot);
 
-  for (const job of state.jobs.filter(job => ['running', 'stopping'].includes(job.status))) {
+  for (const job of state.jobs.filter(job => (job.execution === 'github-actions' ? !actions && active(job) : ['running', 'stopping'].includes(job.status)))) {
     job.status = 'interrupted';
     job.finished = now();
     job.error = '执行服务已重启，工作区已保留。请检查后重试。';
@@ -179,6 +184,100 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
       task.test = job.id;
       message('system', result.passed ? '测试通过，可以发起审查。' : `测试失败（退出码 ${result.exitCode ?? '未知'}），请查看输出。`, task.id);
     }
+  }
+
+  function failJob(job, error) {
+    job.status = 'failed';
+    job.finished = now();
+    job.error = String(error).slice(0, 1_500);
+    message('system', `${jobNames[job.type]}失败。`, job.taskId);
+  }
+
+  function bindRun(job, id) {
+    if (!runPattern.test(id) || (job.runId && job.runId !== id)) throw new RequestError(409, '执行编号不匹配。');
+    job.runId = id;
+    job.runUrl = actions.url(id);
+  }
+
+  async function dispatch(job) {
+    try {
+      const run = await actions.dispatch(job.id);
+      if (run && job.status === 'interrupted') {
+        await actions.cancel(run).catch(() => {});
+        return;
+      }
+      if (job.status !== 'running') return;
+      if (run) bindRun(job, run);
+      if (!job.leasedAt) job.progress = 'GitHub Actions 正在排队';
+    } catch (error) {
+      if (job.status !== 'running') return;
+      if (error.uncertain || job.leasedAt) job.progress = '等待 GitHub Actions 确认派工';
+      else failJob(job, error.message);
+    }
+    await save();
+    pump();
+  }
+
+  let checkingRuns = false;
+  async function reconcileRuns() {
+    if (!actions || checkingRuns || closing || storeError) return;
+    checkingRuns = true;
+    try {
+      for (const job of state.jobs.filter(job => job.execution === 'github-actions' && job.status === 'running')) {
+        const expired = Date.now() - Date.parse(job.started) > 45 * 60_000;
+        if (job.runId && !expired) {
+          const run = await actions.status(job.runId).catch(() => null);
+          if (job.status !== 'running' || run?.status !== 'completed') continue;
+          failJob(job, `GitHub Actions 已结束（${run.conclusion || '未知状态'}），未收到结果。请查看执行记录。`);
+        } else if (expired) {
+          failJob(job, '等待 GitHub Actions 回传超时。');
+        } else continue;
+        await save();
+        pump();
+      }
+    } finally { checkingRuns = false; }
+  }
+
+  async function workerAction(path, body) {
+    const job = state.jobs.find(job => job.id === body.jobId && job.execution === 'github-actions');
+    if (!job) throw new RequestError(404, '执行不存在。');
+    const runId = typeof body.runId === 'string' ? body.runId : '';
+    if (!runPattern.test(runId) || (job.runId && job.runId !== runId)) throw new RequestError(409, '执行编号不匹配。');
+    if (path.endsWith('/result') && job.status !== 'running' && job.runId === runId) return { accepted: true };
+    if (job.status !== 'running') throw new RequestError(409, '执行已停止或结束。');
+    const task = taskFor(job.taskId);
+    const patch = state.jobs.find(item => item.id === job.checkpoint)?.patch || '';
+    if (path.endsWith('/lease')) {
+      bindRun(job, runId);
+      job.leasedAt = now();
+      job.progress = 'GitHub Actions 正在执行';
+      await save();
+      const recent = state.messages.filter(message => message.taskId === task.id).slice(-12).map(message => message.text.slice(0, 700));
+      return { type: job.type, task: task.title, requirement: job.requirement || task.draft, version: job.version, question: job.question, recent, target: task.target || null, base: task.base, patch };
+    }
+    if (!job.leasedAt || job.runId !== runId) throw new RequestError(409, '执行尚未领取。');
+    if (body.status === 'failed') {
+      failJob(job, required(body.error, 1_500, '执行错误'));
+    } else if (body.status === 'completed') {
+      const reply = typeof body.reply === 'string' ? body.reply.slice(0, 12_000) : '';
+      let result;
+      if (job.type === 'code') {
+        if (typeof body.patch !== 'string' || body.patch.length > patchLimit) throw new RequestError(400, '返回的 Git 差异无效或太大。');
+        if (body.patch === patch) failJob(job, reply || 'Codex 未产生代码变更。');
+        else result = { patch: body.patch, digest: digestPatch(body.patch), reply };
+      } else if (job.type === 'test') {
+        if (!Number.isInteger(body.exitCode) || body.exitCode < 0 || body.exitCode > 255 || typeof body.log !== 'string') throw new RequestError(400, '测试结果无效。');
+        if (body.digest !== digestPatch(patch)) failJob(job, '测试的代码差异和派工版本不一致。');
+        else result = { patch, digest: body.digest, passed: body.exitCode === 0, exitCode: body.exitCode, log: body.log.slice(0, 20_000) };
+      } else result = { reply };
+      if (result) {
+        job.status = job.type === 'test' && !result.passed ? 'failed' : 'completed';
+        finish(job, task, result);
+      }
+    } else throw new RequestError(400, '执行结果状态无效。');
+    await save();
+    pump();
+    return { accepted: true };
   }
 
   async function execute(job, task, controller) {
@@ -211,15 +310,23 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
   function pump() {
     if (closing || storeError) return;
     for (const job of state.jobs) {
-      if (controllers.size >= 3) break;
+      if (state.jobs.filter(other => ['running', 'stopping'].includes(other.status)).length >= 3) break;
       if (job.status !== 'queued' || state.jobs.some(other => other.taskId === job.taskId && ['running', 'stopping'].includes(other.status))) continue;
       const task = state.tasks.find(task => task.id === job.taskId);
-      const controller = new AbortController();
-      controllers.set(job.id, controller);
       job.status = 'running';
       job.started = now();
       if (job.type !== 'ask') task.test = null;
-      const run = save().then(() => execute(job, task, controller)).catch(() => controllers.delete(job.id));
+      let handle;
+      if (job.execution === 'github-actions') {
+        job.checkpoint = task.snapshot;
+        job.progress = '正在向 GitHub Actions 派工';
+        handle = () => dispatch(job);
+      } else {
+        const controller = new AbortController();
+        controllers.set(job.id, controller);
+        handle = () => execute(job, task, controller);
+      }
+      const run = save().then(handle).catch(() => controllers.delete(job.id));
       inflight.add(run);
       run.finally(() => inflight.delete(run));
     }
@@ -320,7 +427,7 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
     }
     if (path === '/api/tasks') {
       const id = randomUUID();
-      const task = { id, number: state.tasks.length + 1, title: required(body.title, 100, '任务名称'), draft: required(body.draft, 4_000, '验收条件'), owner: user.id, created: now(), branch: `aingroup/${id}`, base: runner.base, version: 0, reviews: [] };
+      const task = { id, number: state.tasks.length + 1, title: required(body.title, 100, '任务名称'), draft: required(body.draft, 4_000, '验收条件'), owner: user.id, created: now(), branch: `aingroup/${id}`, base: actions?.base || runner.base, target: actions?.target, version: 0, reviews: [] };
       state.tasks.push(task);
       message(user.id, `创建任务「${task.title}」。`, null, id);
       return { id };
@@ -341,12 +448,12 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
       const requestId = required(body.requestId, 80, '请求 ID');
       const prior = state.jobs.find(job => job.requestId === requestId && job.actor === user.id);
       if (prior) return { id: prior.id };
-      if (body.type !== 'test' && !runner.authReady) throw new RequestError(409, '执行机未配置 Codex 凭证。');
+      if (body.type !== 'test' && !actions && !runner.authReady) throw new RequestError(409, '执行机未配置 Codex 凭证。');
       if (body.type !== 'ask' && !task.version) throw new RequestError(409, '请先确认需求。');
       if (body.type === 'test' && task.implementedVersion !== task.version) throw new RequestError(409, '请先实现当前确认的需求版本。');
       if (reviewsInProgress.has(task.id)) throw new RequestError(409, '正在保存审查记录，请稍后重试。');
       if (body.type !== 'ask' && state.jobs.some(job => active(job) && job.taskId === task.id && job.type !== 'ask')) throw new RequestError(409, '此任务已有实现或测试正在执行。');
-      const job = { id: randomUUID(), requestId, taskId: task.id, type: body.type, actor: user.id, status: 'queued', created: now(), version: task.version, requirement: task.requirement, question: body.type === 'ask' ? required(body.question, 4_000, '问题') : undefined };
+      const job = { id: randomUUID(), requestId, taskId: task.id, type: body.type, actor: user.id, status: 'queued', created: now(), version: task.version, requirement: task.requirement, execution: actions ? 'github-actions' : undefined, question: body.type === 'ask' ? required(body.question, 4_000, '问题') : undefined };
       state.jobs.push(job);
       message(user.id, `${jobNames[job.type]}${job.question ? `\n${job.question}` : ` · 需求 v${job.version}`}`, task.id);
       return { id: job.id };
@@ -358,6 +465,12 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
       job.status = controllers.has(job.id) ? 'stopping' : 'interrupted';
       if (job.status === 'interrupted') job.finished = now();
       controllers.get(job.id)?.abort();
+      if (job.execution === 'github-actions' && job.runId) {
+        const cancellation = actions.cancel(job.runId).catch(() => {
+          job.error = '已停止接收结果。GitHub Actions 尚未确认取消。';
+        });
+        await cancellation;
+      }
       return {};
     }
     if (path === '/api/reviews') {
@@ -367,7 +480,7 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
       if (task.reviews.some(review => review.evidence === test.id)) throw new RequestError(409, '该版本已经发起审查。');
       reviewsInProgress.add(task.id);
       try {
-        const current = await runner.snapshot(task, test);
+        const current = test.execution === 'github-actions' ? test : await runner.snapshot(task, test);
         if (current.restored) {
           task.thread = null;
           task.askThread = null;
@@ -391,7 +504,7 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
       const path = requestUrl.pathname;
       const origin = publicOrigin || `http://${req.headers.host}`;
       const cookies = `Path=/; HttpOnly${origin.startsWith('https:') ? '; Secure' : ''}`;
-      if (req.method === 'GET' && path === '/healthz') return json(res, storeError ? 503 : 200, { ok: !storeError });
+      if (req.method === 'GET' && path === '/healthz') return json(res, storeError ? 503 : 200, { ok: !storeError, executor: actions ? 'github-actions' : runner.authReady ? 'local' : 'unconfigured' });
       if (req.method === 'GET' && files.has(path)) {
         const [file, type] = files.get(path);
         res.writeHead(200, { ...headers, 'content-type': `${type}; charset=utf-8` });
@@ -399,6 +512,10 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
       }
       if (req.method === 'POST' && ((req.headers.origin && req.headers.origin !== origin) || req.headers['sec-fetch-site'] === 'cross-site')) throw new RequestError(403, '请求来源无效。');
       if (storeError) throw new RequestError(503, '工作区存储暂不可用，请稍后重试。');
+      if (req.method === 'POST' && ['/api/worker/lease', '/api/worker/result'].includes(path)) {
+        if (!actions?.authorize(req.headers.authorization)) throw new RequestError(401, '执行器凭证无效。');
+        return json(res, 200, await workerAction(path, await readBody(req, 2_000_000)));
+      }
       const sessionId = session(req);
       if (req.method === 'GET' && path === '/api/auth-mode') return json(res, 200, { mode: github ? 'github' : 'code' });
       if (github && req.method === 'GET' && path === '/auth/github') {
@@ -467,10 +584,16 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
   });
 
   const heartbeat = setInterval(() => publish(': ping\n\n'), 15_000).unref();
+  const reconciler = actions && setInterval(() => {
+    const check = reconcileRuns().catch(error => console.error('GitHub Actions status check failed.', error.code || error.name));
+    inflight.add(check);
+    check.finally(() => inflight.delete(check));
+  }, 30_000).unref();
   try {
     await new Promise((ready, reject) => { server.once('error', reject); server.listen(port, host, ready); });
   } catch (error) {
     clearInterval(heartbeat);
+    clearInterval(reconciler);
     await store.close();
     throw error;
   }
@@ -480,6 +603,7 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
     async close() {
       closing = true;
       clearInterval(heartbeat);
+      clearInterval(reconciler);
       for (const [stream] of subscribers) endStream(stream);
       for (const controller of controllers.values()) controller.abort();
       await Promise.all([new Promise((ready, reject) => server.close(err => err ? reject(err) : ready())), ...inflight]);

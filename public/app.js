@@ -59,6 +59,7 @@ function jobCard(job, task) {
     <p class="small">${esc(displayName(job.actor))} · ${clock.format(new Date(job.created))} · v${job.version}</p>
     ${job.error || (busy(job) && job.progress) ? `<p>${esc(job.error || job.progress)}</p>` : ''}
     ${job.type === 'test' && job.log !== undefined ? button('log', '查看测试输出', { id: job.id, link: true }) : ''}
+    ${job.runUrl ? `<p><a href="${esc(job.runUrl)}" target="_blank" rel="noopener noreferrer">GitHub Actions 执行记录 ↗</a></p>` : ''}
     ${canStop ? button('stop', '停止', { id: job.id, link: true }) : ''}</article>`;
 }
 
@@ -80,7 +81,7 @@ function details(task) {
     <p class="requirement">${esc(task.requirement || task.draft)}</p>
     ${task.confirmedBy ? `<p class="small">${esc(displayName(task.confirmedBy))} 已确认</p>` : ''}
     ${button('confirm', task.version ? '更新需求' : '确认需求', { primary: !task.version })}</section>
-    <section><h3>实现与验证</h3>${state.codexReady ? '' : '<p class="small">执行机尚未配置 Codex。</p>'}
+    <section><h3>实现与验证</h3>${state.executor === 'github-actions' ? '<p class="small">在 GitHub Actions 上执行。</p>' : state.codexReady ? '' : '<p class="small">执行机尚未配置 Codex。</p>'}
     <div class="detail-actions">${button('code', '派 Codex 实现', { primary: true, disabled: !task.version || locked || !state.codexReady })}
     ${button('test', '运行测试', { disabled: task.implementedVersion !== task.version || !task.version || locked })}
     ${task.snapshot ? button('diff', '查看差异', { id: task.snapshot }) : ''}</div></section>

@@ -42,7 +42,7 @@ async function gitCommand(cwd, args, input, env = gitEnv) {
 
 const git = (cwd, ...args) => gitCommand(cwd, args);
 
-async function makeSample(path) {
+export async function makeSample(path) {
   mkdirSync(path, { recursive: true });
   await git(path, 'init', '-b', 'main');
   writeFileSync(join(path, '.gitattributes'), '* text=auto eol=lf\n');
@@ -53,6 +53,22 @@ async function makeSample(path) {
   await gitCommand(path, ['-c', 'user.name=AInGroup', '-c', 'user.email=sample@localhost', 'commit', '-m', 'Add sample app'], undefined, {
     ...gitEnv, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date
   });
+}
+
+export async function readPatch(cwd, base) {
+  await git(cwd, 'add', '-N', '-A', '--', '.');
+  return git(cwd, 'diff', '--no-ext-diff', '--no-textconv', '--binary', base, '--', '.');
+}
+
+export function applyPatch(cwd, patch) {
+  if (patch) return gitCommand(cwd, ['apply', '--binary', '--whitespace=nowarn', '-'], patch);
+}
+
+export async function runProjectTests(cwd, args, signal) {
+  if (!Array.isArray(args) || !args.length || args.some(arg => typeof arg !== 'string' || !arg)) throw new Error('测试命令须为非空的 JSON 字符串数组。');
+  const [bin, ...parameters] = args;
+  const result = await command(bin, parameters, { cwd, signal, timeout: 240_000 });
+  return { exitCode: result.code, log: [result.stdout, result.stderr].join('\n').trim().slice(0, 20_000) };
 }
 
 export async function makeRunner(data, { codexBin = process.env.AINGROUP_CODEX_BIN || 'codex', auth = process.env.AINGROUP_CODEX_AUTH || 'key', codexPrefix = [] } = {}) {
@@ -78,7 +94,7 @@ export async function makeRunner(data, { codexBin = process.env.AINGROUP_CODEX_B
     if (branchExists) await git(bare, 'worktree', 'add', cwd, task.branch);
     else await git(bare, 'worktree', 'add', '-b', task.branch, cwd, task.base);
     try {
-      if (checkpoint?.patch) await gitCommand(cwd, ['apply', '--binary', '--whitespace=nowarn', '-'], checkpoint.patch);
+      await applyPatch(cwd, checkpoint?.patch);
     } catch (error) {
       await git(bare, 'worktree', 'remove', '--force', cwd);
       throw new Error(`无法从已保存的差异恢复工作区。${error.message}`);
@@ -88,8 +104,7 @@ export async function makeRunner(data, { codexBin = process.env.AINGROUP_CODEX_B
 
   async function snapshot(task, checkpoint) {
     const { cwd, restored } = await prepare(task, checkpoint);
-    await git(cwd, 'add', '-N', '-A', '--', '.');
-    const patch = await git(cwd, 'diff', '--no-ext-diff', '--no-textconv', '--binary', task.base, '--', '.');
+    const patch = await readPatch(cwd, task.base);
     return { patch, digest: createHash('sha256').update(patch).digest('hex'), restored };
   }
 
@@ -97,11 +112,10 @@ export async function makeRunner(data, { codexBin = process.env.AINGROUP_CODEX_B
     const { cwd, restored } = await prepare(task, checkpoint);
     if (job.type === 'test') {
       const before = await snapshot(task);
-      const [bin, ...args] = testCommand;
-      const result = await command(bin, args, { cwd, signal, timeout: 240_000 });
+      const result = await runProjectTests(cwd, testCommand, signal);
       const after = await snapshot(task);
       if (before.digest !== after.digest) throw new Error('测试期间工作区发生变更，请检查差异后重跑。');
-      return { ...after, passed: result.code === 0, exitCode: result.code, log: [result.stdout, result.stderr].join('\n').trim().slice(0, 20_000) };
+      return { ...after, ...result, passed: result.exitCode === 0 };
     }
 
     if (auth !== 'local' && !key) throw new Error('执行机未配置 CODEX_API_KEY，请管理员配置后重试。');
