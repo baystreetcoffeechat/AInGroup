@@ -35,6 +35,14 @@ npm start
 
 服务默认监听 `127.0.0.1:4310`。给队友使用时，通过团队网络上的 HTTPS 反向代理转发到该地址，关闭代理的 SSE 响应缓冲，并将 `AINGROUP_ORIGIN` 设为对外的 HTTPS origin，例如 `https://aingroup.example.com`。端口可用 `AINGROUP_PORT` 调整。备份应用数据目录时，请把成员登录码、数据库及 SQLite 的配套文件一起作为受限数据保管。
 
+### 云端 Web 入口
+
+云端平台可使用 `npm start` 启动进程，设置 `AINGROUP_HOST=0.0.0.0`，平台提供 `PORT` 和 HTTPS 入口。将 `AINGROUP_ORIGIN` 设置为对外 HTTPS 地址，健康检查使用 `/healthz`。Render 环境会默认使用平台提供的主机绑定和 `RENDER_EXTERNAL_URL`。将 `AINGROUP_DATA` 指向持久卷中的目录，避免重新部署时丢失聊天、任务和登录会话。
+
+也可以在托管平台的 secrets 中设置 `AINGROUP_MEMBERS`，内容为三个不同的 `{"name":"成员名","code":"随机登录码"}` 对象组成的 JSON 数组。每个码可通过 `node -e "console.log(require('node:crypto').randomBytes(24).toString('base64url'))"` 独立生成。把各自的码私下交给成员。
+
+Web 和 Codex 执行使用同一进程的当前版本，需要托管环境能够启动 Codex CLI 并启用其沙箱。托管 Web 入口配置可以独立验证。把执行迁到托管 GitHub Actions 需要单独连接执行工作流。若研发任务含私有内容，使用仅团队可访问的执行仓库保存运行信息。
+
 当前 MVP 用本地成员登录码、SQLite 和单进程部署。支持三个任务并行、同一任务内 Codex 问答续接、真实测试输出、共享审查记录和可选 PR 链接。推送和合并仍由成员在仓库流程中完成。
 
 ## 验证

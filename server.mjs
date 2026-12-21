@@ -20,6 +20,18 @@ class RequestError extends Error {
 }
 
 function membersFor(data) {
+  if (process.env.AINGROUP_MEMBERS) {
+    let members;
+    try { members = JSON.parse(process.env.AINGROUP_MEMBERS); }
+    catch { throw new Error('AINGROUP_MEMBERS 必须是有效的 JSON。'); }
+    if (!Array.isArray(members) || members.length !== 3 || members.some(member =>
+      typeof member?.name !== 'string' || !member.name.trim() || member.name.length > 60 ||
+      typeof member.code !== 'string' || !/^[A-Za-z0-9_-]{24,120}$/.test(member.code)
+    ) || new Set(members.map(member => member.code)).size !== 3) {
+      throw new Error('AINGROUP_MEMBERS 必须提供三位成员的名称以及各自独立的随机登录码。');
+    }
+    return members.map(({ name, code }, index) => ({ name: name.trim(), code, id: `member-${index + 1}` }));
+  }
   mkdirSync(data, { recursive: true });
   const path = join(data, 'members.json');
   try {
@@ -52,6 +64,14 @@ async function readBody(req) {
 }
 
 export async function start({ data = defaultData, host = '127.0.0.1', port = 4310, publicOrigin = process.env.AINGROUP_ORIGIN, runnerOptions, runnerFactory = makeRunner } = {}) {
+  const loopback = ['127.0.0.1', '::1', 'localhost'].includes(host);
+  if (publicOrigin) {
+    const parsed = new URL(publicOrigin);
+    if (parsed.protocol !== 'https:' || parsed.origin !== publicOrigin) throw new Error('AINGROUP_ORIGIN 必须是 HTTPS origin，且不含路径或末尾斜线。');
+  } else if (!loopback) {
+    throw new Error('云端监听需要配置 AINGROUP_ORIGIN。');
+  }
+  mkdirSync(data, { recursive: true });
   const members = membersFor(data);
   const db = new DatabaseSync(join(data, 'workspace.sqlite'));
   db.exec(`PRAGMA journal_mode=WAL;
@@ -259,6 +279,7 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
       const path = new URL(req.url, 'http://localhost').pathname;
       const origin = publicOrigin || `http://${req.headers.host}`;
       const cookies = `Path=/; HttpOnly; SameSite=Strict${origin.startsWith('https:') ? '; Secure' : ''}`;
+      if (req.method === 'GET' && path === '/healthz') return json(res, 200, { ok: true });
       if (req.method === 'GET' && files.has(path)) {
         const [file, type] = files.get(path);
         res.writeHead(200, { ...headers, 'content-type': `${type}; charset=utf-8` });
@@ -337,7 +358,11 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   if (process.argv.includes('--invites')) {
     for (const member of membersFor(defaultData)) console.log(`${member.name}\t${member.code}`);
   } else {
-    const app = await start({ port: Number(process.env.AINGROUP_PORT || '4310') });
+    const app = await start({
+      host: process.env.AINGROUP_HOST || (process.env.RENDER === 'true' ? '0.0.0.0' : '127.0.0.1'),
+      port: Number(process.env.PORT || process.env.AINGROUP_PORT || '4310'),
+      publicOrigin: process.env.AINGROUP_ORIGIN || process.env.RENDER_EXTERNAL_URL
+    });
     console.log(`AInGroup · ${app.url} · 获取成员登录码：npm run invite`);
     for (const name of ['SIGINT', 'SIGTERM']) process.once(name, () => app.close().catch(console.error));
   }
