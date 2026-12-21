@@ -49,10 +49,21 @@ export async function makeSample(path) {
   writeFileSync(join(path, 'app.mjs'), `export const greeting = () => '你好';\nexport const offline = () => '网络不可用';\nexport const settings = () => '设置';\n`);
   writeFileSync(join(path, 'app.test.mjs'), `import assert from 'node:assert/strict';\nimport { test } from 'node:test';\nimport { greeting, offline, settings } from './app.mjs';\n\ntest('App text', () => {\n  for (const label of [greeting(), offline(), settings()]) assert.ok(label.length > 0);\n});\n`);
   await git(path, 'add', '.');
+  await commitBaseline(path, 'Add sample app');
+}
+
+async function commitBaseline(path, message) {
   const date = '2026-01-01T00:00:00Z';
-  await gitCommand(path, ['-c', 'user.name=AInGroup', '-c', 'user.email=sample@localhost', 'commit', '-m', 'Add sample app'], undefined, {
+  await gitCommand(path, ['-c', 'user.name=AInGroup', '-c', 'user.email=sample@localhost', 'commit', '-m', message], undefined, {
     ...gitEnv, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date
   });
+}
+
+export async function initializeSource(path, sourceCommit) {
+  await git(path, 'init', '-b', 'main');
+  await git(path, 'add', '-f', '--', '.');
+  await commitBaseline(path, `AInGroup source snapshot ${sourceCommit}`);
+  return (await git(path, 'rev-parse', 'HEAD')).trim();
 }
 
 export async function readPatch(cwd, base) {
@@ -67,7 +78,7 @@ export function applyPatch(cwd, patch) {
 export async function runProjectTests(cwd, args, signal) {
   if (!Array.isArray(args) || !args.length || args.some(arg => typeof arg !== 'string' || !arg)) throw new Error('测试命令须为非空的 JSON 字符串数组。');
   const [bin, ...parameters] = args;
-  const result = await command(bin, parameters, { cwd, signal, timeout: 240_000 });
+  const result = await command(bin, parameters, { cwd, signal, timeout: 240_000, env: { ...shellEnv, CI: 'true', NO_COLOR: '1' } });
   return { exitCode: result.code, log: [result.stdout, result.stderr].join('\n').trim().slice(0, 20_000) };
 }
 

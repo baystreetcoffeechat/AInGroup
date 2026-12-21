@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -131,4 +131,32 @@ test('dispatch rejects a public worker repository before sending the job', async
   } });
   await assert.rejects(actions.dispatch(randomUUID()), /私有/);
   assert.equal(requests, 1);
+});
+
+test('the real-source worker snapshot carries no tracked dotenv file, vendored dependencies or Git history', async () => {
+  const folder = mkdtempSync(join(tmpdir(), 'aingroup-source-'));
+  try {
+    const source = join(folder, 'source');
+    const runnerTemp = join(folder, 'temp');
+    const input = join(runnerTemp, 'aingroup-input');
+    mkdirSync(join(source, 'backend', 'node_modules'), { recursive: true });
+    mkdirSync(input, { recursive: true });
+    writeFileSync(join(source, 'backend', '.env.local'), 'MARKER=fixture-only\n');
+    writeFileSync(join(source, 'backend', 'node_modules', 'fixture.js'), 'export default null;\n');
+    writeFileSync(join(source, 'backend', 'app.js'), 'export const count = 1;\n');
+    const git = (...args) => runNode('git', ['-C', source, ...args]);
+    await git('init', '-b', 'main');
+    await git('add', '-f', '.');
+    await git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@localhost', 'commit', '-m', 'Original repository');
+    const base = (await git('rev-parse', 'HEAD')).stdout.trim();
+    writeFileSync(join(input, 'request.json'), JSON.stringify({ target: repo, base, type: 'test', patch: '' }));
+    const env = { ...process.env, RUNNER_TEMP: runnerTemp, GITHUB_WORKSPACE: folder };
+    await runNode(process.execPath, ['worker/bridge.mjs', 'bundle'], { env });
+    await runNode(process.execPath, ['worker/bridge.mjs', 'prepare'], { env });
+    const workspace = join(folder, 'app');
+    assert.match(readFileSync(join(workspace, 'backend', 'app.js'), 'utf8'), /count = 1/);
+    assert.equal(existsSync(join(workspace, 'backend', '.env.local')), false);
+    assert.equal(existsSync(join(workspace, 'backend', 'node_modules', 'fixture.js')), false);
+    await assert.rejects(runNode('git', ['-C', workspace, 'cat-file', '-e', `${base}^{commit}`]));
+  } finally { rmSync(folder, { recursive: true, force: true }); }
 });

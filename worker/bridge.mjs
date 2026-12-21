@@ -1,8 +1,8 @@
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { appendFileSync, cpSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { basename, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { applyPatch, makeSample, readPatch, runProjectTests } from '../runner.mjs';
+import { applyPatch, initializeSource, makeSample, readPatch, runProjectTests } from '../runner.mjs';
 import { commitPattern, digestPatch, repoPattern, runPattern } from '../actions-runner.mjs';
 
 const env = process.env;
@@ -12,6 +12,8 @@ const inputDir = join(temp, 'aingroup-input');
 const outputDir = join(temp, 'aingroup-result');
 const inputPath = join(inputDir, 'request.json');
 const outputPath = join(outputDir, 'result.json');
+const archivePath = join(inputDir, 'source.tar');
+const basePath = join(temp, 'aingroup-baseline.txt');
 const promptPath = join(temp, 'aingroup-prompt.txt');
 const replyPath = join(temp, 'aingroup-reply.txt');
 const read = file => JSON.parse(readFileSync(file, 'utf8'));
@@ -45,7 +47,8 @@ function validate(request) {
   return request;
 }
 
-const gitHead = () => execFileSync('git', ['rev-parse', 'HEAD'], { cwd: workspace, encoding: 'utf8' }).trim();
+const gitHead = (cwd = workspace) => execFileSync('git', ['rev-parse', 'HEAD'], { cwd, encoding: 'utf8' }).trim();
+const exclusions = ['**/node_modules/**', '**/.env*', '**/.npmrc', '**/*.pem', '**/*.p12', '**/*.pfx', '**/*.keystore', '.aingroup-worker/**', '.github/workflows/aingroup-worker.yml'];
 
 function writeResult(result) {
   mkdirSync(outputDir, { recursive: true });
@@ -57,12 +60,33 @@ if (kind === 'lease') {
   mkdirSync(inputDir, { recursive: true });
   writeFileSync(inputPath, JSON.stringify(request));
   appendFileSync(env.GITHUB_OUTPUT, `type=${request.type}\nbase=${request.base}\ntarget=${request.target || ''}\n`);
+} else if (kind === 'bundle') {
+  const request = validate(read(inputPath));
+  if (request.target) {
+    const source = join(env.GITHUB_WORKSPACE, 'source');
+    if (gitHead(source) !== request.base) throw new Error('检出的源仓库不匹配任务的 Git 基线。');
+    const argumentsList = exclusions.map(pattern => `:(exclude,glob)${pattern}`);
+    execFileSync('git', ['archive', '--format=tar', `--output=${archivePath}`, 'HEAD', '--', '.', ...argumentsList], { cwd: source });
+  }
+  const controlRoot = join(inputDir, 'control');
+  mkdirSync(join(controlRoot, 'worker'), { recursive: true });
+  const sourceRoot = resolve(import.meta.dirname, '..');
+  for (const file of ['runner.mjs', 'actions-runner.mjs', 'worker/bridge.mjs']) cpSync(join(sourceRoot, file), join(controlRoot, file));
 } else if (kind === 'prepare') {
   const request = validate(read(inputPath));
-  if (!request.target) await makeSample(workspace);
-  if (gitHead() !== request.base) throw new Error('Git 基线与任务记录不一致。');
+  let base;
+  if (request.target) {
+    mkdirSync(workspace, { recursive: true });
+    execFileSync('tar', ['-xf', archivePath, '-C', workspace]);
+    base = await initializeSource(workspace, request.base);
+  } else {
+    await makeSample(workspace);
+    base = gitHead();
+    if (base !== request.base) throw new Error('示例 App Git 基线与任务记录不一致。');
+  }
+  writeFileSync(basePath, base);
   await applyPatch(workspace, request.patch);
-  const restored = await readPatch(workspace, request.base);
+  const restored = await readPatch(workspace, base);
   if (restored !== request.patch) throw new Error('恢复后的代码差异与派工快照不一致。');
   if (request.type !== 'test') {
     const goal = request.type === 'ask'
@@ -77,9 +101,17 @@ if (kind === 'lease') {
   } else if (request.type === 'test') {
     try {
       const command = request.target ? JSON.parse(env.AINGROUP_TEST_COMMAND || '["node","--test"]') : [process.execPath, '--test'];
-      const { exitCode, log } = await runProjectTests(workspace, command);
-      const patch = await readPatch(workspace, request.base);
-      if (patch !== request.patch || gitHead() !== request.base) throw new Error('测试修改了待审查代码，请检查运行记录。');
+      const subdirectory = request.target && env.AINGROUP_TEST_SUBDIR;
+      let cwd = workspace;
+      if (subdirectory) {
+        if (!/^[\w-]+(?:\/[\w-]+)*$/.test(subdirectory)) throw new Error('测试子目录无效。');
+        cwd = join(temp, 'aingroup-test-source');
+        cpSync(join(workspace, subdirectory), cwd, { recursive: true, verbatimSymlinks: true, filter: path => !['.git', 'node_modules'].includes(basename(path)) && !basename(path).startsWith('.env') });
+      }
+      const { exitCode, log } = await runProjectTests(cwd, command);
+      const base = readFileSync(basePath, 'utf8');
+      const patch = await readPatch(workspace, base);
+      if (patch !== request.patch || gitHead() !== base) throw new Error('测试修改了待审查代码，请检查运行记录。');
       if (exitCode === null) throw new Error('测试进程提前结束。');
       writeResult({ status: 'completed', exitCode, log, digest: digestPatch(patch) });
     } catch (error) {
@@ -90,8 +122,9 @@ if (kind === 'lease') {
   } else {
     try {
       const reply = readFileSync(replyPath, 'utf8').trim().slice(0, 12_000);
-      const patch = await readPatch(workspace, request.base);
-      if (gitHead() !== request.base || (request.type === 'ask' && patch !== request.patch)) throw new Error('Codex 修改了 Git 基线或只读任务的工作区。');
+      const base = readFileSync(basePath, 'utf8');
+      const patch = await readPatch(workspace, base);
+      if (gitHead() !== base || (request.type === 'ask' && patch !== request.patch)) throw new Error('Codex 修改了 Git 基线或只读任务的工作区。');
       writeResult({ status: 'completed', reply, ...(request.type === 'code' ? { patch } : {}) });
     } catch (error) {
       writeResult({ status: 'failed', error: error.message.slice(0, 1_500) });

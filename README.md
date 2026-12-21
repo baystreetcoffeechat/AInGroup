@@ -64,9 +64,9 @@ Postgres 保存聊天、会话、需求、测试输出、已完成改动的补�
    | AInGroup 中的文件 | 私有执行仓库中的路径 |
    | --- | --- |
    | `worker/aingroup-worker.yml` | `.github/workflows/aingroup-worker.yml` |
-   | `worker/bridge.mjs` | `worker/bridge.mjs` |
-   | `runner.mjs` | `runner.mjs` |
-   | `actions-runner.mjs` | `actions-runner.mjs` |
+   | `worker/bridge.mjs` | `.aingroup-worker/worker/bridge.mjs` |
+   | `runner.mjs` | `.aingroup-worker/runner.mjs` |
+   | `actions-runner.mjs` | `.aingroup-worker/actions-runner.mjs` |
 
 2. 在私有仓库的 **Settings → Secrets and variables → Actions** 添加变量 `AINGROUP_WEB_URL`（Render 网址，末尾不加斜杠）和两个 secret。`OPENAI_API_KEY` 使用团队 OpenAI API 项目的密钥。`AINGROUP_WORKER_SECRET` 使用新生成的随机字符串，例如用 `node -e "console.log(require('node:crypto').randomBytes(32).toString('base64url'))"` 生成。任务和结果 artifacts 在私有仓库保留一天。
 3. 在 Render 服务的 **Environment** 中一次性添加以下三个变量，然后部署。凭证直接填入对应的秘密配置。
@@ -79,7 +79,9 @@ Postgres 保存聊天、会话、需求、测试输出、已完成改动的补�
 
 4. Render 的 `/healthz` 会显示 `executor: github-actions`。在项目群新建示例 App 任务，确认需求、派 Codex 实现、运行测试并发起审查。执行记录会在任务详情显示 GitHub Actions 链接，差异和测试输出留在 AInGroup 中。审查使用已验证的补丁，成员可以附上已有的 PR。
 
-接入实际 App 时，在 Render 另设 `AINGROUP_TARGET_REPO` 和 `AINGROUP_TARGET_COMMIT`，分别填写目标仓库 `owner/repo` 和完整的 40 字符基线 SHA。新任务使用该基线。私有目标仓库在执行仓库再加 `AINGROUP_TARGET_READ_TOKEN`，只授予目标仓库的 **Contents → Read** 权限。可用 Actions 仓库变量 `AINGROUP_TEST_COMMAND` 定义测试命令的 JSON 数组，例如 `["node","--test"]`。测试如果依赖安装步骤，可配置由仓库维护者控制的脚本作为测试命令。每次运行都从固定基线和已保存补丁重建工作区，Codex 问答可以引用任务上下文，执行器不会推送代码或合并 PR。
+接入实际 App 时，在 Render 另设 `AINGROUP_TARGET_REPO` 和 `AINGROUP_TARGET_COMMIT`，分别填写目标仓库 `owner/repo` 和完整的 40 字符基线 SHA。新任务使用该基线。目标仓库与执行仓库相同时，GitHub 的默认令牌可读取代码。另一个私有目标仓库需要 `AINGROUP_TARGET_READ_TOKEN`，只授予目标仓库的 **Contents → Read** 权限。可用 Actions 仓库变量 `AINGROUP_TEST_COMMAND` 定义测试命令的 JSON 数组，例如 `["node","--test"]`，以及用 `AINGROUP_TEST_SUBDIR` 指定在临时副本中测试的子目录。
+
+准备任务从真实 Git 基线导出已过滤的源码快照。Codex 和测试任务在另一台执行机用快照与已保存的补丁重建工作区。快照排除原仓库历史、`.env` 文件、常见私钥文件、`node_modules` 与执行器文件。Codex 问答可以引用任务上下文，审查记录指向通过测试的差异。推送和合并由成员在仓库中操作。
 
 当前 MVP 采用单进程部署。本机试用可以使用 SQLite 和本地生成的登录码。Render Blueprint 使用 GitHub 登录与 Postgres。支持三个任务并行、同一任务内 Codex 问答续接、真实测试输出、共享审查记录和可选 PR 链接。推送和合并仍由成员在仓库流程中完成。
 
