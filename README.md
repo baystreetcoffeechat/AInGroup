@@ -40,6 +40,8 @@ npm start
 
 在 Render 选择 **New → Blueprint**，连接本仓库并选择 `cloud-entry` 分支。`render.yaml` 定义一个 Free Web Service。Render 会提供 HTTPS 地址，应用自动使用该地址和平台端口。
 
+用 Render 的 GitHub 集成连接仓库。Blueprint 将 `aingroup` 服务绑定到 `cloud-entry`，推送到这个分支会触发部署。可在 Render 的 **Deploys** 页面核对触发方式与部署结果。
+
 在 GitHub 的 [Developer settings → OAuth Apps](https://github.com/settings/developers) 创建应用。Homepage URL 填 Render 的 HTTPS 首页，Authorization callback URL 填同一地址加 `/auth/github/callback`。如果 Render 网址还未确定，可以先用占位地址注册 OAuth App，部署后再编辑这两个网址。配置以下环境变量。
 
 | 环境变量 | 值 |

@@ -3,6 +3,8 @@ services:
     name: aingroup
     runtime: node
     plan: free
+    branch: cloud-entry
+    autoDeployTrigger: commit
     buildCommand: npm ci
     startCommand: npm start
     healthCheckPath: /healthz
