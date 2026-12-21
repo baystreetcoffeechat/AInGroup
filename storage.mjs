@@ -32,7 +32,7 @@ export async function openStorage(data, databaseUrl = process.env.DATABASE_URL) 
   const { default: pg } = await import('pg');
   let pool;
   try {
-    pool = new pg.Pool({ connectionString: databaseUrl, max: 3, connectionTimeoutMillis: 15_000 });
+    pool = new pg.Pool({ connectionString: databaseUrl, enableChannelBinding: true, max: 3, connectionTimeoutMillis: 15_000 });
     pool.on('error', error => console.error('Postgres idle connection closed.', error.code || 'connection error'));
     await pool.query(`CREATE TABLE IF NOT EXISTS aingroup_workspace (
       id INTEGER PRIMARY KEY CHECK (id=1), revision BIGINT NOT NULL, data JSONB NOT NULL
