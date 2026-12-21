@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { makeRunner } from './runner.mjs';
 import { openStorage } from './storage.mjs';
+import { cookieValue, createGitHubAuth, githubFromEnv, loginPattern } from './github-auth.mjs';
 
 const root = fileURLToPath(new URL('.', import.meta.url));
 const defaultData = resolve(process.env.AINGROUP_DATA || join(root, '.aingroup'));
@@ -63,7 +64,7 @@ async function readBody(req) {
   } catch { throw new RequestError(400, '请求格式错误。'); }
 }
 
-export async function start({ data = defaultData, host = '127.0.0.1', port = 4310, publicOrigin = process.env.AINGROUP_ORIGIN, databaseUrl = process.env.DATABASE_URL, runnerOptions, runnerFactory = makeRunner } = {}) {
+export async function start({ data = defaultData, host = '127.0.0.1', port = 4310, publicOrigin = process.env.AINGROUP_ORIGIN, databaseUrl = process.env.DATABASE_URL, githubConfig = githubFromEnv(), runnerOptions, runnerFactory = makeRunner } = {}) {
   const loopback = ['127.0.0.1', '::1', 'localhost'].includes(host);
   if (publicOrigin) {
     const parsed = new URL(publicOrigin);
@@ -71,14 +72,31 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
   } else if (!loopback) {
     throw new Error('云端监听需要配置 AINGROUP_ORIGIN。');
   }
-  if (databaseUrl && !loopback && !process.env.AINGROUP_MEMBERS) throw new Error('云端 Postgres 部署需要固定的 AINGROUP_MEMBERS。');
+  const github = githubConfig && createGitHubAuth(githubConfig);
+  if (databaseUrl && !loopback && !github && !process.env.AINGROUP_MEMBERS) throw new Error('请为云端部署配置 GitHub 登录。');
+  const protectedCookies = Boolean(github && publicOrigin);
+  const sessionCookie = protectedCookies ? '__Host-aingroup' : 'aingroup';
+  const handshakeCookie = protectedCookies ? '__Host-aingroup_oauth' : 'aingroup_oauth';
   mkdirSync(data, { recursive: true });
-  const members = membersFor(data);
+  const localMembers = github ? [] : membersFor(data);
   const runner = await runnerFactory(data, runnerOptions);
   const store = await openStorage(data, databaseUrl);
   let state;
   try { state = await store.load(); }
   catch (error) { await store.close(); throw error; }
+  if (!github && state.githubOwner) {
+    await store.close();
+    throw new Error('此工作区已启用 GitHub 登录，请恢复 GitHub 配置。');
+  }
+  if (github) {
+    if (state.githubOwner && state.githubOwner !== github.owner) {
+      await store.close();
+      throw new Error('当前 GitHub 管理员与数据库中已绑定的管理员不一致。');
+    }
+    state.githubOwner = github.owner;
+    state.githubMembers ??= [];
+  }
+  const members = github ? state.githubMembers : localMembers;
   const subscribers = new Map();
   const controllers = new Map();
   const inflight = new Set();
@@ -96,7 +114,8 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
       revision: state.revision,
       project: runner.label,
       codexReady: runner.authReady,
-      members: members.map(({ id, name }) => ({ id, name })),
+      members: members.map(({ id, name, login, active }) => ({ id, name, login, active })),
+      managedBy: github?.owner,
       messages: state.messages,
       tasks: state.tasks.map(({ thread, askThread, ...task }) => task),
       jobs: state.jobs.map(({ requestId, requirement, question, patch, ...job }) => job)
@@ -104,10 +123,15 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
   }
 
   function publish(event) {
-    for (const [stream] of subscribers) {
-      if (stream.writableLength > 512_000) stream.end();
+    for (const [stream, info] of subscribers) {
+      if (stream.writableEnded || stream.destroyed || stream.writableLength > 512_000 || info.expires <= Date.now()) endStream(stream);
       else stream.write(event);
     }
+  }
+
+  function endStream(stream) {
+    subscribers.delete(stream);
+    if (!stream.writableEnded && !stream.destroyed) stream.end();
   }
 
   function save() {
@@ -124,7 +148,7 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
       if (storeError) return;
       storeError = error;
       console.error('AInGroup workspace save failed.', error.code || error.message);
-      for (const [stream] of subscribers) stream.end();
+      for (const [stream] of subscribers) endStream(stream);
     });
     return write;
   }
@@ -214,8 +238,39 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
   };
 
   function session(req) {
-    const raw = /(?:^|;\s*)aingroup=([\w-]+)/.exec(req.headers.cookie || '')?.[1];
-    return raw && hash(raw).toString('hex');
+    const raw = cookieValue(req, sessionCookie);
+    return raw && /^[\w-]{32}$/.test(raw) ? sessionHash(raw) : null;
+  }
+
+  const sessionHash = raw => hash(github ? `github:${raw}` : raw).toString('hex');
+
+  async function createSession(res, user, prior, cookies, location) {
+    const raw = token();
+    await store.createSession(sessionHash(raw), user.id, Date.now() + cookieAge * 1000, prior);
+    const fresh = `${sessionCookie}=${raw}; Max-Age=${cookieAge}; ${cookies}; SameSite=Strict`;
+    if (location) {
+      res.writeHead(303, { ...headers, location, 'set-cookie': [fresh, clearHandshake(cookies)] });
+      return res.end();
+    }
+    return json(res, 200, { me: user.id, ...JSON.parse(committedView) }, { 'set-cookie': fresh });
+  }
+
+  const clearHandshake = cookies => `${handshakeCookie}=; Max-Age=0; ${cookies}; SameSite=Lax`;
+
+  async function allowGitHubUser(profile) {
+    let member = members.find(user => user.id === profile.id);
+    if (!member) {
+      if (profile.id !== github.owner) return null;
+      member = { ...profile, active: true };
+      members.push(member);
+      await save();
+    } else if (!member.active) {
+      return null;
+    } else if (member.name !== profile.name || member.login !== profile.login) {
+      Object.assign(member, profile);
+      await save();
+    }
+    return member;
   }
 
   function taskFor(id) {
@@ -231,6 +286,33 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
   const reviewsInProgress = new Set();
 
   async function action(path, body, user) {
+    if (path === '/api/members/invite' || path === '/api/members/remove') {
+      if (!github || user.id !== github.owner) throw new RequestError(403, '此操作仅限工作区管理员。');
+      if (path.endsWith('/remove')) {
+        const member = members.find(member => member.id === body.memberId && member.active && member.id !== github.owner);
+        if (!member) throw new RequestError(404, '找不到可移除的成员。');
+        member.active = false;
+        for (const [stream, info] of subscribers) if (info.memberId === member.id) endStream(stream);
+        await save();
+        await store.deleteMemberSessions(member.id);
+        return {};
+      }
+      const login = required(body.login, 40, 'GitHub 用户名').replace(/^@/, '');
+      if (!loginPattern.test(login)) throw new RequestError(400, '请输入有效的 GitHub 用户名。');
+      const profile = await github.lookup(login);
+      if (!profile) throw new RequestError(404, '找不到这个 GitHub 用户。');
+      const existing = members.find(member => member.id === profile.id);
+      if (existing?.active) throw new RequestError(409, '这个账号已经在工作区。');
+      if (members.filter(member => member.active).length >= 3) throw new RequestError(409, '此工作区已有三位成员。');
+      if (existing) {
+        await store.deleteMemberSessions(profile.id);
+        if (existing.active || members.filter(member => member.active).length >= 3) throw new RequestError(409, '名单已更新，请查看后重试。');
+        Object.assign(existing, profile, { active: true });
+      } else {
+        members.push({ ...profile, active: true });
+      }
+      return {};
+    }
     if (path === '/api/messages') {
       if (body.taskId) taskFor(body.taskId);
       message(user.id, required(body.text, 4_000, '消息'), body.taskId || null);
@@ -305,9 +387,10 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
 
   const server = createServer(async (req, res) => {
     try {
-      const path = new URL(req.url, 'http://localhost').pathname;
+      const requestUrl = new URL(req.url, 'http://localhost');
+      const path = requestUrl.pathname;
       const origin = publicOrigin || `http://${req.headers.host}`;
-      const cookies = `Path=/; HttpOnly; SameSite=Strict${origin.startsWith('https:') ? '; Secure' : ''}`;
+      const cookies = `Path=/; HttpOnly${origin.startsWith('https:') ? '; Secure' : ''}`;
       if (req.method === 'GET' && path === '/healthz') return json(res, storeError ? 503 : 200, { ok: !storeError });
       if (req.method === 'GET' && files.has(path)) {
         const [file, type] = files.get(path);
@@ -317,28 +400,49 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
       if (req.method === 'POST' && ((req.headers.origin && req.headers.origin !== origin) || req.headers['sec-fetch-site'] === 'cross-site')) throw new RequestError(403, '请求来源无效。');
       if (storeError) throw new RequestError(503, '工作区存储暂不可用，请稍后重试。');
       const sessionId = session(req);
+      if (req.method === 'GET' && path === '/api/auth-mode') return json(res, 200, { mode: github ? 'github' : 'code' });
+      if (github && req.method === 'GET' && path === '/auth/github') {
+        const { url, handshake } = github.start(origin);
+        res.writeHead(302, { ...headers, location: url, 'set-cookie': `${handshakeCookie}=${handshake}; Max-Age=600; ${cookies}; SameSite=Lax` });
+        return res.end();
+      }
+      if (github && req.method === 'GET' && path === '/auth/github/callback') {
+        let result = 'github-failed';
+        try {
+          const profile = await github.finish(origin, requestUrl.searchParams, cookieValue(req, handshakeCookie));
+          if (profile) {
+            const user = await allowGitHubUser(profile);
+            if (user) return await createSession(res, user, sessionId, cookies, '/');
+            result = 'not-invited';
+          }
+        } catch (error) {
+          console.error('GitHub login could not complete.', error.cause?.code || error.code || error.name);
+        }
+        res.writeHead(303, { ...headers, location: `/?login=${result}`, 'set-cookie': clearHandshake(cookies) });
+        return res.end();
+      }
       if (req.method === 'POST' && path === '/api/login') {
+        if (github) throw new RequestError(404, '请通过 GitHub 登录。');
         const { code } = await readBody(req);
         const candidate = hash(required(code, 120, '登录码'));
         const user = members.find(member => timingSafeEqual(candidate, hash(member.code)));
         if (!user) throw new RequestError(401, '登录码无效。');
-        const raw = token();
-        await store.createSession(hash(raw).toString('hex'), user.id, Date.now() + cookieAge * 1000, sessionId);
-        return json(res, 200, { me: user.id, ...JSON.parse(committedView) }, { 'set-cookie': `aingroup=${raw}; Max-Age=${cookieAge}; ${cookies}` });
+        return await createSession(res, user, sessionId, cookies);
       }
       const logged = sessionId && await store.getSession(sessionId);
-      const user = logged && members.find(member => member.id === logged.member);
+      const user = logged && members.find(member => member.id === logged.member && member.active !== false);
       if (!user) throw new RequestError(401, '请先使用成员登录码登录。');
       if (req.method === 'POST' && path === '/api/logout') {
         await store.deleteSession(sessionId);
-        for (const [stream, info] of subscribers) if (info.sessionId === sessionId) stream.end();
-        return json(res, 200, {}, { 'set-cookie': `aingroup=; Max-Age=0; ${cookies}` });
+        for (const [stream, info] of subscribers) if (info.sessionId === sessionId) endStream(stream);
+        return json(res, 200, {}, { 'set-cookie': `${sessionCookie}=; Max-Age=0; ${cookies}; SameSite=Strict` });
       }
       if (req.method === 'GET' && path === '/api/workspace') return json(res, 200, { me: user.id, ...JSON.parse(committedView) });
       if (req.method === 'GET' && path === '/api/events') {
         res.writeHead(200, { ...headers, 'content-type': 'text/event-stream; charset=utf-8', 'x-accel-buffering': 'no' });
-        subscribers.set(res, { sessionId, expires: logged.expires });
+        subscribers.set(res, { sessionId, expires: logged.expires, memberId: user.id });
         res.on('close', () => subscribers.delete(res));
+        res.on('error', () => endStream(res));
         return res.write(`event: workspace\ndata: ${committedView}\n\n`);
       }
       if (req.method === 'GET' && path === '/api/diff') {
@@ -362,12 +466,7 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
     }
   });
 
-  const heartbeat = setInterval(() => {
-    for (const [stream, info] of subscribers) {
-      if (info.expires <= Date.now() || stream.writableLength > 512_000) stream.end();
-      else stream.write(': ping\n\n');
-    }
-  }, 15_000).unref();
+  const heartbeat = setInterval(() => publish(': ping\n\n'), 15_000).unref();
   try {
     await new Promise((ready, reject) => { server.once('error', reject); server.listen(port, host, ready); });
   } catch (error) {
@@ -381,7 +480,7 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
     async close() {
       closing = true;
       clearInterval(heartbeat);
-      for (const [stream] of subscribers) stream.end();
+      for (const [stream] of subscribers) endStream(stream);
       for (const controller of controllers.values()) controller.abort();
       await Promise.all([new Promise((ready, reject) => server.close(err => err ? reject(err) : ready())), ...inflight]);
       await writes;

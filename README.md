@@ -40,22 +40,22 @@ npm start
 
 在 Render 选择 **New → Blueprint**，连接本仓库并选择 `cloud-entry` 分支。`render.yaml` 定义一个 Free Web Service。Render 会提供 HTTPS 地址，应用自动使用该地址和平台端口。
 
-配置两项环境变量：
+在 GitHub 的 [Developer settings → OAuth Apps](https://github.com/settings/developers) 创建应用。Homepage URL 填 Render 的 HTTPS 首页，Authorization callback URL 填同一地址加 `/auth/github/callback`。如果 Render 网址还未确定，可以先用占位地址注册 OAuth App，部署后再编辑这两个网址。配置以下环境变量。
 
 | 环境变量 | 值 |
 | --- | --- |
 | `DATABASE_URL` | Neon 面板为 AInGroup 数据库提供的连接字符串。应用在首次启动时创建工作区与会话表，原有本地 SQLite 数据仍保存在本机。 |
-| `AINGROUP_MEMBERS` | 三个 `{"name":"成员名","code":"随机登录码"}` 对象组成的 JSON 数组。每位成员使用独立的随机码。 |
+| `GITHUB_CLIENT_ID` | GitHub OAuth App 的 Client ID。 |
+| `GITHUB_CLIENT_SECRET` | GitHub OAuth App 新生成的 Client Secret。 |
+| `AINGROUP_OWNER_GITHUB_ID` | 第一位管理员的 GitHub 数字 ID。浏览 `https://api.github.com/users/你的用户名` 可查看 `id`。 |
 
-用下面的命令生成三份登录码和对应的 JSON，填入 Render 后把各自的码私下交给成员。成员在数组中的位置对应其任务和发言记录，改名或更换登录码时请保留其位置。
+管理员用 GitHub 登录后，点击页面上方的「成员」，添加另外两位成员的 GitHub 用户名，然后把工作台的网址给他们。应用向 GitHub 读取账号标识与公开资料，成员名单保存在 Postgres。添加成员不会向 GitHub 用户发送消息。三人的开发操作权限一致，管理员额外可以管理成员。
 
-```powershell
-node -e "const { randomBytes } = require('node:crypto'); console.log(JSON.stringify(['A', 'B', 'C'].map(name => ({ name, code: randomBytes(24).toString('base64url') }))));"
-```
+如果 Render 服务已存在，在服务的 **Environment** 页面添加三个 GitHub 变量后重新部署。登录码模式建立的会话需要重新登录。新启用的 GitHub 账号会以各自的 GitHub 用户 ID 记录新的操作。
 
 Postgres 保存聊天、会话、需求、测试输出、已完成改动的补丁和审查记录。服务可以从原 Git 基线和已保存的补丁恢复工作区。Render 休眠仍会带来冷启动，正在运行的执行可能中断，本地 Codex 线程丢失后会建立新线程。此 Blueprint 可验证三人登录、群聊和需求记录；完整的云端 Codex 派工还需要有凭证且支持沙箱的执行环境，GitHub Actions 连接尚未接入。
 
-当前 MVP 用本地成员登录码、SQLite 和单进程部署。支持三个任务并行、同一任务内 Codex 问答续接、真实测试输出、共享审查记录和可选 PR 链接。推送和合并仍由成员在仓库流程中完成。
+当前 MVP 采用单进程部署。本机试用可以使用 SQLite 和本地生成的登录码。Render Blueprint 使用 GitHub 登录与 Postgres。支持三个任务并行、同一任务内 Codex 问答续接、真实测试输出、共享审查记录和可选 PR 链接。推送和合并仍由成员在仓库流程中完成。
 
 ## 验证
 

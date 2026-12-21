@@ -30,7 +30,8 @@ function displayName(id) {
 
 function avatar(id) {
   const name = displayName(id);
-  return `<span class="avatar ${esc(id)}" title="${esc(name)}" aria-label="${esc(name)}">${esc(id === 'codex' ? '✦' : id === 'system' ? '◆' : name.slice(-1))}</span>`;
+  const letter = id.startsWith('github-') ? Array.from(name)[0]?.toUpperCase() : name.slice(-1);
+  return `<span class="avatar ${esc(id)}" title="${esc(name)}" aria-label="${esc(name)}">${esc(id === 'codex' ? '✦' : id === 'system' ? '◆' : letter)}</span>`;
 }
 
 function button(action, label, { id, primary, disabled, link } = {}) {
@@ -102,7 +103,8 @@ function render() {
   $('title').textContent = task?.title || '项目群聊';
   $('group').setAttribute('aria-current', task ? 'false' : 'page');
   $('task-nav').innerHTML = state.tasks.map(item => `<button class="nav-item" data-action="task" data-id="${item.id}" aria-current="${item.id === task?.id ? 'page' : 'false'}"><span class="nav-num">${String(item.number).padStart(2, '0')}</span><span>${esc(item.title)}</span></button>`).join('');
-  $('members').innerHTML = state.members.map(member => avatar(member.id)).join('');
+  $('members').innerHTML = state.members.filter(member => member.active !== false).map(member => avatar(member.id)).join('');
+  $('manage-members').hidden = state.managedBy !== me;
   $('me').innerHTML = `${avatar(me)} <strong>${esc(displayName(me))}</strong>`;
   if (lastChannel !== selected || lastMessage !== latest || !timeline.innerHTML) {
     timeline.innerHTML = `${!task ? '<div class="intro"><span class="project-icon" aria-hidden="true">#</span><h2>项目群聊</h2><p>在这里讨论需求和查看任务进展。每位成员都可以创建任务、调用 Codex 并发起审查。</p></div>' : ''}
@@ -126,11 +128,22 @@ function select(id) {
   render();
 }
 
-function loginScreen() {
+async function loginScreen() {
   source?.close();
   $('workspace').hidden = true;
   $('login').hidden = false;
-  $('code').focus();
+  try {
+    const { mode } = await api('auth-mode');
+    $('login-form').hidden = mode !== 'code';
+    $('github-login').hidden = mode !== 'github';
+    $('login-description').textContent = mode === 'github' ? '使用已获邀请的 GitHub 账号进入项目群聊。' : '使用你的成员登录码进入项目群聊。';
+    if (mode === 'code') $('code').focus();
+    const login = new URLSearchParams(location.search).get('login');
+    if (login) {
+      $('login-error').textContent = login === 'not-invited' ? '这个 GitHub 账号尚未加入工作区，请联系管理员。' : 'GitHub 登录未完成，请重试。';
+      history.replaceState(null, '', location.pathname + location.hash);
+    }
+  } catch (error) { $('login-error').textContent = error.message; }
 }
 
 function enter(workspace) {
@@ -220,6 +233,21 @@ document.addEventListener('click', async event => {
     if (action === 'group' || action === 'task') select(id || null);
     if (action === 'close') $('dialog').close();
     if (action === 'logout') { await api('logout', {}); loginScreen(); }
+    if (action === 'members') {
+      const members = state.members.filter(member => member.active);
+      const hasRoom = members.length < 3;
+      const list = members.map(member => `<div class="member-row">${avatar(member.id)}<div><strong>${esc(member.name)}</strong><small>@${esc(member.login)}</small></div>${member.id === me ? '<span class="tag">管理员</span>' : button('remove-member', '撤销访问', { id: member.id })}</div>`).join('');
+      const field = '<label for="github-username">GitHub 用户名</label><input id="github-username" name="login" required maxlength="40" placeholder="例如 octocat"><p class="small">添加后，把本页网址发给队友，他们就能用 GitHub 登录。</p>';
+      openDialog(`工作区成员 · ${members.length}/3`, list + (hasRoom ? field : ''), hasRoom ? fields => api('members/invite', fields) : null, '添加成员');
+    }
+    if (action === 'remove-member') {
+      control.disabled = true;
+      try {
+        await api('members/remove', { memberId: id });
+        $('dialog').close();
+        notify('已撤销该成员的访问权限。');
+      } finally { control.disabled = false; }
+    }
     if (action === 'new') openDialog('新建任务', '<label for="task-title">任务名称</label><input id="task-title" name="title" required maxlength="100" placeholder="例如，增加离线提示"><label for="task-draft">验收条件</label><textarea id="task-draft" name="draft" required rows="4" maxlength="4000"></textarea>', async fields => {
       const result = await api('tasks', fields);
       enter(await api('workspace'));

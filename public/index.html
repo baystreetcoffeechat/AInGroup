@@ -12,13 +12,14 @@
     <div class="login-card">
       <div class="brand"><span class="mark" aria-hidden="true">↳</span><strong>AInGroup</strong></div>
       <h1>加入开发工作台</h1>
-      <p>使用你的成员登录码进入项目群聊。</p>
-      <form id="login-form">
+      <p id="login-description">正在连接项目群聊…</p>
+      <a id="github-login" href="/auth/github" class="login-link primary" hidden>使用 GitHub 登录 <span aria-hidden="true">→</span></a>
+      <form id="login-form" hidden>
         <label for="code">成员登录码</label>
         <input id="code" name="code" type="password" autocomplete="current-password" required maxlength="120">
         <button class="primary" type="submit">进入项目群 <span aria-hidden="true">→</span></button>
-        <p id="login-error" role="alert"></p>
       </form>
+      <p id="login-error" role="alert"></p>
     </div>
   </section>
 
@@ -38,7 +39,7 @@
     <main class="main">
       <header class="topbar">
         <div><div class="breadcrumb" id="breadcrumb"></div><h1 id="title">项目群聊</h1></div>
-        <div class="top-actions"><div id="members" class="members"></div><button class="primary" data-action="new"><span aria-hidden="true">＋</span> 新建任务</button></div>
+        <div class="top-actions"><div id="members" class="members"></div><button id="manage-members" data-action="members" hidden>成员</button><button class="primary" data-action="new"><span aria-hidden="true">＋</span> 新建任务</button></div>
       </header>
       <div class="main-grid">
         <section class="conversation" aria-label="消息">

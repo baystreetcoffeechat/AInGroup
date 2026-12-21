@@ -14,6 +14,7 @@ function openSqlite(data) {
   const insert = db.prepare('INSERT INTO sessions VALUES (?, ?, ?)');
   const find = db.prepare('SELECT member, expires FROM sessions WHERE token=? AND expires>?');
   const remove = db.prepare('DELETE FROM sessions WHERE token=?');
+  const removeMember = db.prepare('DELETE FROM sessions WHERE member=?');
   return {
     load: () => JSON.parse(load.get()?.data ?? initial),
     save: content => save.run(content),
@@ -23,6 +24,7 @@ function openSqlite(data) {
     },
     getSession: token => find.get(token, Date.now()),
     deleteSession: token => remove.run(token),
+    deleteMemberSessions: member => removeMember.run(member),
     close: () => db.close()
   };
 }
@@ -64,6 +66,9 @@ export async function openStorage(data, databaseUrl = process.env.DATABASE_URL) 
     },
     async deleteSession(token) {
       await pool.query('DELETE FROM aingroup_sessions WHERE token=$1', [token]);
+    },
+    async deleteMemberSessions(member) {
+      await pool.query('DELETE FROM aingroup_sessions WHERE member=$1', [member]);
     },
     close: () => pool.end()
   };
