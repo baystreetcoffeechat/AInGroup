@@ -3,8 +3,8 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DatabaseSync } from 'node:sqlite';
 import { makeRunner } from './runner.mjs';
+import { openStorage } from './storage.mjs';
 
 const root = fileURLToPath(new URL('.', import.meta.url));
 const defaultData = resolve(process.env.AINGROUP_DATA || join(root, '.aingroup'));
@@ -63,7 +63,7 @@ async function readBody(req) {
   } catch { throw new RequestError(400, '请求格式错误。'); }
 }
 
-export async function start({ data = defaultData, host = '127.0.0.1', port = 4310, publicOrigin = process.env.AINGROUP_ORIGIN, runnerOptions, runnerFactory = makeRunner } = {}) {
+export async function start({ data = defaultData, host = '127.0.0.1', port = 4310, publicOrigin = process.env.AINGROUP_ORIGIN, databaseUrl = process.env.DATABASE_URL, runnerOptions, runnerFactory = makeRunner } = {}) {
   const loopback = ['127.0.0.1', '::1', 'localhost'].includes(host);
   if (publicOrigin) {
     const parsed = new URL(publicOrigin);
@@ -71,20 +71,21 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
   } else if (!loopback) {
     throw new Error('云端监听需要配置 AINGROUP_ORIGIN。');
   }
+  if (databaseUrl && !loopback && !process.env.AINGROUP_MEMBERS) throw new Error('云端 Postgres 部署需要固定的 AINGROUP_MEMBERS。');
   mkdirSync(data, { recursive: true });
   const members = membersFor(data);
-  const db = new DatabaseSync(join(data, 'workspace.sqlite'));
-  db.exec(`PRAGMA journal_mode=WAL;
-    CREATE TABLE IF NOT EXISTS workspace (id INTEGER PRIMARY KEY CHECK (id=1), data TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, member TEXT NOT NULL, expires INTEGER NOT NULL);`);
-  const dbState = db.prepare('SELECT data FROM workspace WHERE id=1');
-  const saveState = db.prepare('INSERT INTO workspace VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET data=excluded.data');
-  const state = JSON.parse(dbState.get()?.data || '{"revision":0,"messages":[],"tasks":[],"jobs":[]}');
   const runner = await runnerFactory(data, runnerOptions);
+  const store = await openStorage(data, databaseUrl);
+  let state;
+  try { state = await store.load(); }
+  catch (error) { await store.close(); throw error; }
   const subscribers = new Map();
   const controllers = new Map();
   const inflight = new Set();
   let closing = false;
+  let storeError;
+  let writes = Promise.resolve();
+  let committedView;
 
   function message(actor, text, taskId = null, link = null) {
     state.messages.push({ id: randomUUID(), actor, text, taskId, link, at: now() });
@@ -102,22 +103,41 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
     };
   }
 
-  function save() {
-    state.revision++;
-    saveState.run(JSON.stringify(state));
-    const event = `id: ${state.revision}\nevent: workspace\ndata: ${JSON.stringify(view())}\n\n`;
+  function publish(event) {
     for (const [stream] of subscribers) {
       if (stream.writableLength > 512_000) stream.end();
       else stream.write(event);
     }
   }
 
+  function save() {
+    const revision = ++state.revision;
+    const content = JSON.stringify(state);
+    const visible = JSON.stringify(view());
+    const write = writes.then(async () => {
+      if (storeError) throw storeError;
+      await store.save(content, revision);
+      committedView = visible;
+      publish(`id: ${revision}\nevent: workspace\ndata: ${visible}\n\n`);
+    });
+    writes = write.catch(error => {
+      if (storeError) return;
+      storeError = error;
+      console.error('AInGroup workspace save failed.', error.code || error.message);
+      for (const [stream] of subscribers) stream.end();
+    });
+    return write;
+  }
+
+  const checkpointFor = task => state.jobs.find(job => job.id === task.snapshot);
+
   for (const job of state.jobs.filter(job => ['running', 'stopping'].includes(job.status))) {
     job.status = 'interrupted';
     job.finished = now();
     job.error = '执行服务已重启，工作区已保留。请检查后重试。';
   }
-  save();
+  try { await save(); }
+  catch (error) { await store.close(); throw error; }
 
   function finish(job, task, result) {
     Object.assign(job, result);
@@ -140,10 +160,16 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
   async function execute(job, task, controller) {
     try {
       const result = await runner.run(task, job, update => {
+        if (update.resetThreads) {
+          task.thread = null;
+          task.askThread = null;
+        }
         if (update.thread) task[job.type === 'ask' ? 'askThread' : 'thread'] = update.thread;
-        if (update.progress) job.progress = update.progress;
-        save();
-      }, controller.signal);
+        if (update.progress) {
+          job.progress = update.progress;
+          publish(`event: progress\ndata: ${JSON.stringify({ id: job.id, progress: job.progress })}\n\n`);
+        }
+      }, controller.signal, checkpointFor(task));
       job.status = job.type === 'test' && !result.passed ? 'failed' : 'completed';
       finish(job, task, result);
     } catch (error) {
@@ -153,13 +179,13 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
       message('system', `${jobNames[job.type]}${job.status === 'failed' ? '失败' : '已停止'}。`, job.taskId);
     } finally {
       controllers.delete(job.id);
-      save();
+      await save();
       pump();
     }
   }
 
   function pump() {
-    if (closing) return;
+    if (closing || storeError) return;
     for (const job of state.jobs) {
       if (controllers.size >= 3) break;
       if (job.status !== 'queued' || state.jobs.some(other => other.taskId === job.taskId && ['running', 'stopping'].includes(other.status))) continue;
@@ -169,8 +195,7 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
       job.status = 'running';
       job.started = now();
       if (job.type !== 'ask') task.test = null;
-      save();
-      const run = execute(job, task, controller);
+      const run = save().then(() => execute(job, task, controller)).catch(() => controllers.delete(job.id));
       inflight.add(run);
       run.finally(() => inflight.delete(run));
     }
@@ -260,7 +285,11 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
       if (task.reviews.some(review => review.evidence === test.id)) throw new RequestError(409, '该版本已经发起审查。');
       reviewsInProgress.add(task.id);
       try {
-        const current = await runner.snapshot(task);
+        const current = await runner.snapshot(task, test);
+        if (current.restored) {
+          task.thread = null;
+          task.askThread = null;
+        }
         if (current.digest !== test.digest || latestTest(task)?.id !== test.id || state.jobs.some(job => job.taskId === task.id && active(job))) throw new RequestError(409, '工作区或需求已更新，请重新测试。');
         const pr = body.pr ? required(body.pr, 500, 'PR 链接') : '';
         if (pr && !/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+\/?$/.test(pr)) throw new RequestError(400, '请输入 GitHub PR 的 HTTPS 链接。');
@@ -279,13 +308,14 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
       const path = new URL(req.url, 'http://localhost').pathname;
       const origin = publicOrigin || `http://${req.headers.host}`;
       const cookies = `Path=/; HttpOnly; SameSite=Strict${origin.startsWith('https:') ? '; Secure' : ''}`;
-      if (req.method === 'GET' && path === '/healthz') return json(res, 200, { ok: true });
+      if (req.method === 'GET' && path === '/healthz') return json(res, storeError ? 503 : 200, { ok: !storeError });
       if (req.method === 'GET' && files.has(path)) {
         const [file, type] = files.get(path);
         res.writeHead(200, { ...headers, 'content-type': `${type}; charset=utf-8` });
         return res.end(readFileSync(join(root, 'public', file)));
       }
       if (req.method === 'POST' && ((req.headers.origin && req.headers.origin !== origin) || req.headers['sec-fetch-site'] === 'cross-site')) throw new RequestError(403, '请求来源无效。');
+      if (storeError) throw new RequestError(503, '工作区存储暂不可用，请稍后重试。');
       const sessionId = session(req);
       if (req.method === 'POST' && path === '/api/login') {
         const { code } = await readBody(req);
@@ -293,24 +323,23 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
         const user = members.find(member => timingSafeEqual(candidate, hash(member.code)));
         if (!user) throw new RequestError(401, '登录码无效。');
         const raw = token();
-        db.prepare('DELETE FROM sessions WHERE expires < ? OR token = ?').run(Date.now(), sessionId || '');
-        db.prepare('INSERT INTO sessions VALUES (?, ?, ?)').run(hash(raw).toString('hex'), user.id, Date.now() + cookieAge * 1000);
-        return json(res, 200, { me: user.id, ...view() }, { 'set-cookie': `aingroup=${raw}; Max-Age=${cookieAge}; ${cookies}` });
+        await store.createSession(hash(raw).toString('hex'), user.id, Date.now() + cookieAge * 1000, sessionId);
+        return json(res, 200, { me: user.id, ...JSON.parse(committedView) }, { 'set-cookie': `aingroup=${raw}; Max-Age=${cookieAge}; ${cookies}` });
       }
-      const logged = sessionId && db.prepare('SELECT member, expires FROM sessions WHERE token=? AND expires>?').get(sessionId, Date.now());
+      const logged = sessionId && await store.getSession(sessionId);
       const user = logged && members.find(member => member.id === logged.member);
       if (!user) throw new RequestError(401, '请先使用成员登录码登录。');
       if (req.method === 'POST' && path === '/api/logout') {
-        db.prepare('DELETE FROM sessions WHERE token=?').run(sessionId);
+        await store.deleteSession(sessionId);
         for (const [stream, info] of subscribers) if (info.sessionId === sessionId) stream.end();
         return json(res, 200, {}, { 'set-cookie': `aingroup=; Max-Age=0; ${cookies}` });
       }
-      if (req.method === 'GET' && path === '/api/workspace') return json(res, 200, { me: user.id, ...view() });
+      if (req.method === 'GET' && path === '/api/workspace') return json(res, 200, { me: user.id, ...JSON.parse(committedView) });
       if (req.method === 'GET' && path === '/api/events') {
         res.writeHead(200, { ...headers, 'content-type': 'text/event-stream; charset=utf-8', 'x-accel-buffering': 'no' });
         subscribers.set(res, { sessionId, expires: logged.expires });
         res.on('close', () => subscribers.delete(res));
-        return res.write(`id: ${state.revision}\nevent: workspace\ndata: ${JSON.stringify(view())}\n\n`);
+        return res.write(`event: workspace\ndata: ${committedView}\n\n`);
       }
       if (req.method === 'GET' && path === '/api/diff') {
         const id = new URL(req.url, 'http://localhost').searchParams.get('job');
@@ -320,7 +349,7 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
       }
       if (req.method === 'POST') {
         const result = await action(path, await readBody(req), user);
-        save();
+        await save();
         pump();
         return json(res, 200, result);
       }
@@ -339,7 +368,13 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
       else stream.write(': ping\n\n');
     }
   }, 15_000).unref();
-  await new Promise((ready, reject) => { server.once('error', reject); server.listen(port, host, ready); });
+  try {
+    await new Promise((ready, reject) => { server.once('error', reject); server.listen(port, host, ready); });
+  } catch (error) {
+    clearInterval(heartbeat);
+    await store.close();
+    throw error;
+  }
   pump();
   return {
     url: `http://${host}:${server.address().port}`,
@@ -349,7 +384,8 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
       for (const [stream] of subscribers) stream.end();
       for (const controller of controllers.values()) controller.abort();
       await Promise.all([new Promise((ready, reject) => server.close(err => err ? reject(err) : ready())), ...inflight]);
-      db.close();
+      await writes;
+      await store.close();
     }
   };
 }

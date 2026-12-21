@@ -4,12 +4,13 @@
 
 ## 本机试用
 
-需要 Node.js 24 或以上、Git 和已安装的 Codex CLI。项目本身无需安装 npm 依赖。默认会在 `.aingroup` 内创建一个带真实测试命令的示例 App，以及三份独立的成员登录码。
+需要 Node.js 24 或以上、Git 和已安装的 Codex CLI。默认会在 `.aingroup` 内创建一个带真实测试命令的示例 App，以及三份独立的成员登录码。
 
 ```powershell
 # 本机试用，使用这台电脑上已登录的 Codex CLI
 codex login status
 $env:AINGROUP_CODEX_AUTH = 'local'
+npm ci
 npm start
 ```
 
@@ -35,16 +36,27 @@ npm start
 
 服务默认监听 `127.0.0.1:4310`。给队友使用时，通过团队网络上的 HTTPS 反向代理转发到该地址，关闭代理的 SSE 响应缓冲，并将 `AINGROUP_ORIGIN` 设为对外的 HTTPS origin，例如 `https://aingroup.example.com`。端口可用 `AINGROUP_PORT` 调整。备份应用数据目录时，请把成员登录码、数据库及 SQLite 的配套文件一起作为受限数据保管。
 
-### 云端 Web 入口
+### Render Free + Neon
 
-云端平台可使用 `npm start` 启动进程，设置 `AINGROUP_HOST=0.0.0.0`，平台提供 `PORT` 和 HTTPS 入口。将 `AINGROUP_ORIGIN` 设置为对外 HTTPS 地址，健康检查使用 `/healthz`。Render 环境会默认使用平台提供的主机绑定和 `RENDER_EXTERNAL_URL`。将 `AINGROUP_DATA` 指向持久卷中的目录，避免重新部署时丢失聊天、任务和登录会话。
+在 Render 选择 **New → Blueprint**，连接本仓库并选择 `cloud-entry` 分支。`render.yaml` 定义一个 Free Web Service。Render 会提供 HTTPS 地址，应用自动使用该地址和平台端口。
 
-也可以在托管平台的 secrets 中设置 `AINGROUP_MEMBERS`，内容为三个不同的 `{"name":"成员名","code":"随机登录码"}` 对象组成的 JSON 数组。每个码可通过 `node -e "console.log(require('node:crypto').randomBytes(24).toString('base64url'))"` 独立生成。把各自的码私下交给成员。
+配置两项环境变量：
 
-Web 和 Codex 执行使用同一进程的当前版本，需要托管环境能够启动 Codex CLI 并启用其沙箱。托管 Web 入口配置可以独立验证。把执行迁到托管 GitHub Actions 需要单独连接执行工作流。若研发任务含私有内容，使用仅团队可访问的执行仓库保存运行信息。
+| 环境变量 | 值 |
+| --- | --- |
+| `DATABASE_URL` | Neon 面板为 AInGroup 数据库提供的连接字符串。应用在首次启动时创建工作区与会话表，原有本地 SQLite 数据仍保存在本机。 |
+| `AINGROUP_MEMBERS` | 三个 `{"name":"成员名","code":"随机登录码"}` 对象组成的 JSON 数组。每位成员使用独立的随机码。 |
+
+用下面的命令生成三份登录码和对应的 JSON，填入 Render 后把各自的码私下交给成员。成员在数组中的位置对应其任务和发言记录，改名或更换登录码时请保留其位置。
+
+```powershell
+node -e "const { randomBytes } = require('node:crypto'); console.log(JSON.stringify(['A', 'B', 'C'].map(name => ({ name, code: randomBytes(24).toString('base64url') }))));"
+```
+
+Postgres 保存聊天、会话、需求、测试输出、已完成改动的补丁和审查记录。服务可以从原 Git 基线和已保存的补丁恢复工作区。Render 休眠仍会带来冷启动，正在运行的执行可能中断，本地 Codex 线程丢失后会建立新线程。此 Blueprint 可验证三人登录、群聊和需求记录；完整的云端 Codex 派工还需要有凭证且支持沙箱的执行环境，GitHub Actions 连接尚未接入。
 
 当前 MVP 用本地成员登录码、SQLite 和单进程部署。支持三个任务并行、同一任务内 Codex 问答续接、真实测试输出、共享审查记录和可选 PR 链接。推送和合并仍由成员在仓库流程中完成。
 
 ## 验证
 
-`npm test` 用三个独立会话验证实时群聊、并行派工、需求版本冲突、测试输出和审查记录。默认使用可重复的 Codex 子进程替身，Git 工作区和测试命令实际运行。使用本机已登录的 Codex 跑同一套流程时，先设 `$env:AINGROUP_TEST_REAL = '1'`，再运行 `npm test`。
+`npm test` 用三个独立会话验证实时群聊、并行派工、需求版本冲突、测试输出和审查记录。默认使用可重复的 Codex 子进程替身，Git 工作区和测试命令实际运行。设置 `AINGROUP_TEST_DATABASE_URL` 指向一个干净的测试 Postgres 数据库，可再验证重建服务和工作区后的恢复。使用本机已登录的 Codex 跑同一套流程时，设置 `$env:AINGROUP_TEST_REAL = '1'`。

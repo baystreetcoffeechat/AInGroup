@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -8,10 +8,11 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { start } from '../server.mjs';
 
 const real = process.env.AINGROUP_TEST_REAL === '1';
+const databaseUrl = process.env.AINGROUP_TEST_DATABASE_URL || '';
 const labels = ['欢迎回到示例 App', '离线时仍可浏览', '设置中心'];
 const functions = ['greeting', 'offline', 'settings'];
 
-test(`three independent members complete the shared workflow (${real ? 'real Codex' : 'subprocess fixture'})`, { timeout: real ? 420_000 : 60_000 }, async () => {
+test(`three independent members complete the shared workflow (${real ? 'real Codex' : 'subprocess fixture'}, ${databaseUrl ? 'Postgres restart' : 'SQLite'})`, { timeout: real ? 420_000 : 60_000 }, async () => {
   const data = mkdtempSync(join(tmpdir(), 'aingroup-flow-'));
   const fixture = join(data, 'fixture.mjs');
   writeFileSync(fixture, `import { readFileSync, writeFileSync } from 'node:fs';
@@ -27,7 +28,8 @@ writeFileSync('app.mjs', lines.map(line => line.startsWith('export const ' + nam
 console.log(JSON.stringify({type:'thread.started',thread_id: randomUUID()}));
 console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'更新完成。'}}));
 console.log(JSON.stringify({type:'turn.completed'}));`);
-  const app = await start({ data, port: 0, runnerOptions: real ? { auth: 'local' } : { auth: 'local', codexBin: process.execPath, codexPrefix: [fixture] } });
+  const options = { data, databaseUrl, port: 0, runnerOptions: real ? { auth: 'local' } : { auth: 'local', codexBin: process.execPath, codexPrefix: [fixture] } };
+  let app = await start(options);
   let stream;
   try {
     async function call(path, { cookie, body, expected = 200 } = {}) {
@@ -94,6 +96,19 @@ console.log(JSON.stringify({type:'turn.completed'}));`);
       assert.equal(job.exitCode, 0);
       assert.match(job.log, /App text/);
     }
+    if (databaseUrl) {
+      const fresh = join(data, 'fresh-filesystem');
+      mkdirSync(fresh);
+      writeFileSync(join(fresh, 'members.json'), JSON.stringify(members));
+      await stream.cancel();
+      stream = null;
+      await app.close();
+      app = null;
+      app = await start({ ...options, data: fresh });
+      const session = await call('workspace', { cookie: first });
+      assert.equal(session.result.me, members[0].id);
+      assert.ok(session.result.messages.some(message => message.text === 'Hello from member 0'));
+    }
     await Promise.all(result.map(({ id, cookie }) => call('reviews', { cookie, body: { taskId: id } })));
     const { result: workspace } = await call('workspace', { cookie: cookies[2] });
     for (const [index, item] of result.entries()) {
@@ -110,7 +125,7 @@ console.log(JSON.stringify({type:'turn.completed'}));`);
     await call('workspace', { cookie: first, expected: 401 });
   } finally {
     await stream?.cancel();
-    await app.close();
+    await app?.close();
     rmSync(data, { recursive: true, force: true });
   }
 });

@@ -1,2 +1,4 @@
 .aingroup/
 node_modules/
+.env
+.env.*

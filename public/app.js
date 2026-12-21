@@ -147,6 +147,14 @@ function enter(workspace) {
     state = update;
     render();
   });
+  source.addEventListener('progress', event => {
+    const update = JSON.parse(event.data);
+    const job = state.jobs.find(job => job.id === update.id && busy(job));
+    if (job && job.taskId === selected) {
+      job.progress = update.progress;
+      $('details').innerHTML = details(activeTask());
+    }
+  });
   source.onerror = async () => {
     $('connection').hidden = false;
     try { await api('workspace'); } catch (error) { if (error.status === 401) loginScreen(); }

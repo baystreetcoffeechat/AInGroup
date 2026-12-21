@@ -34,11 +34,13 @@ function command(bin, args, { cwd, env = shellEnv, input, onLine, signal, timeou
   });
 }
 
-async function git(cwd, ...args) {
-  const result = await command('git', ['-c', 'core.hooksPath=' + (process.platform === 'win32' ? 'NUL' : '/dev/null'), ...args], { cwd, env: gitEnv });
+async function gitCommand(cwd, args, input, env = gitEnv) {
+  const result = await command('git', ['-c', 'core.hooksPath=' + (process.platform === 'win32' ? 'NUL' : '/dev/null'), ...args], { cwd, env, input });
   if (result.code || result.truncated) throw new Error(result.truncated ? 'Git 输出超出 MVP 支持的大小。' : result.stderr.trim() || 'Git 命令执行失败。');
   return result.stdout;
 }
+
+const git = (cwd, ...args) => gitCommand(cwd, args);
 
 async function makeSample(path) {
   mkdirSync(path, { recursive: true });
@@ -47,7 +49,10 @@ async function makeSample(path) {
   writeFileSync(join(path, 'app.mjs'), `export const greeting = () => '你好';\nexport const offline = () => '网络不可用';\nexport const settings = () => '设置';\n`);
   writeFileSync(join(path, 'app.test.mjs'), `import assert from 'node:assert/strict';\nimport { test } from 'node:test';\nimport { greeting, offline, settings } from './app.mjs';\n\ntest('App text', () => {\n  for (const label of [greeting(), offline(), settings()]) assert.ok(label.length > 0);\n});\n`);
   await git(path, 'add', '.');
-  await git(path, '-c', 'user.name=AInGroup', '-c', 'user.email=sample@localhost', 'commit', '-m', 'Add sample app');
+  const date = '2026-01-01T00:00:00Z';
+  await gitCommand(path, ['-c', 'user.name=AInGroup', '-c', 'user.email=sample@localhost', 'commit', '-m', 'Add sample app'], undefined, {
+    ...gitEnv, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date
+  });
 }
 
 export async function makeRunner(data, { codexBin = process.env.AINGROUP_CODEX_BIN || 'codex', auth = process.env.AINGROUP_CODEX_AUTH || 'key', codexPrefix = [] } = {}) {
@@ -66,21 +71,30 @@ export async function makeRunner(data, { codexBin = process.env.AINGROUP_CODEX_B
   const base = (await git(bare, 'rev-parse', 'HEAD')).trim();
   const location = task => join(worktrees, task.id);
 
-  async function prepare(task) {
+  async function prepare(task, checkpoint) {
     const cwd = location(task);
-    if (!existsSync(join(cwd, '.git'))) await git(bare, 'worktree', 'add', '-b', task.branch, cwd, task.base);
-    return cwd;
+    if (existsSync(join(cwd, '.git'))) return { cwd, restored: false };
+    const branchExists = (await git(bare, 'branch', '--list', task.branch)).trim();
+    if (branchExists) await git(bare, 'worktree', 'add', cwd, task.branch);
+    else await git(bare, 'worktree', 'add', '-b', task.branch, cwd, task.base);
+    try {
+      if (checkpoint?.patch) await gitCommand(cwd, ['apply', '--binary', '--whitespace=nowarn', '-'], checkpoint.patch);
+    } catch (error) {
+      await git(bare, 'worktree', 'remove', '--force', cwd);
+      throw new Error(`无法从已保存的差异恢复工作区。${error.message}`);
+    }
+    return { cwd, restored: true };
   }
 
-  async function snapshot(task) {
-    const cwd = await prepare(task);
+  async function snapshot(task, checkpoint) {
+    const { cwd, restored } = await prepare(task, checkpoint);
     await git(cwd, 'add', '-N', '-A', '--', '.');
     const patch = await git(cwd, 'diff', '--no-ext-diff', '--no-textconv', '--binary', task.base, '--', '.');
-    return { patch, digest: createHash('sha256').update(patch).digest('hex') };
+    return { patch, digest: createHash('sha256').update(patch).digest('hex'), restored };
   }
 
-  async function run(task, job, emit, signal) {
-    const cwd = await prepare(task);
+  async function run(task, job, emit, signal, checkpoint) {
+    const { cwd, restored } = await prepare(task, checkpoint);
     if (job.type === 'test') {
       const before = await snapshot(task);
       const [bin, ...args] = testCommand;
@@ -92,7 +106,9 @@ export async function makeRunner(data, { codexBin = process.env.AINGROUP_CODEX_B
 
     if (auth !== 'local' && !key) throw new Error('执行机未配置 CODEX_API_KEY，请管理员配置后重试。');
     const sandbox = job.type === 'ask' ? 'read-only' : 'workspace-write';
-    const threadId = job.type === 'ask' ? task.askThread : task.thread;
+    // Runtime threads are local to the prior worktree, whereas checkpoints are durable.
+    const threadId = restored ? null : job.type === 'ask' ? task.askThread : task.thread;
+    if (restored) emit({ resetThreads: true });
     const platformOptions = process.platform === 'win32' ? ['-c', 'features.prefer_mxc=true'] : [];
     const before = job.type === 'code' ? await snapshot(task) : null;
     const args = [...codexPrefix, ...platformOptions, '-s', sandbox, '-a', 'never', 'exec', '--ignore-user-config', '--ignore-rules', '--json'];
