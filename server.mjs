@@ -1,0 +1,344 @@
+import { createServer } from 'node:http';
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
+import { makeRunner } from './runner.mjs';
+
+const root = fileURLToPath(new URL('.', import.meta.url));
+const defaultData = resolve(process.env.AINGROUP_DATA || join(root, '.aingroup'));
+const token = () => randomBytes(24).toString('base64url');
+const hash = value => createHash('sha256').update(value).digest();
+const now = () => new Date().toISOString();
+const active = job => ['queued', 'running', 'stopping'].includes(job.status);
+const jobNames = { ask: '向 Codex 提问', code: '派 Codex 实现', test: '运行测试' };
+const cookieAge = 7 * 24 * 60 * 60;
+
+class RequestError extends Error {
+  constructor(status, message) { super(message); this.status = status; }
+}
+
+function membersFor(data) {
+  mkdirSync(data, { recursive: true });
+  const path = join(data, 'members.json');
+  try {
+    return JSON.parse(readFileSync(path, 'utf8'));
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    const members = ['成员 A', '成员 B', '成员 C'].map((name, index) => ({ id: `member-${index + 1}`, name, code: token() }));
+    writeFileSync(path, JSON.stringify(members, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+    return members;
+  }
+}
+
+function required(value, max, label) {
+  if (typeof value !== 'string' || !value.trim() || value.length > max) throw new RequestError(400, `${label}须填写，最多 ${max} 字符。`);
+  return value.trim();
+}
+
+async function readBody(req) {
+  if (req.headers['content-type']?.split(';')[0] !== 'application/json') throw new RequestError(415, '请使用 JSON 请求。');
+  let body = '';
+  for await (const bytes of req) {
+    body += bytes;
+    if (body.length > 32_000) throw new RequestError(413, '请求太长。');
+  }
+  try {
+    const value = JSON.parse(body);
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error();
+    return value;
+  } catch { throw new RequestError(400, '请求格式错误。'); }
+}
+
+export async function start({ data = defaultData, host = '127.0.0.1', port = 4310, publicOrigin = process.env.AINGROUP_ORIGIN, runnerOptions, runnerFactory = makeRunner } = {}) {
+  const members = membersFor(data);
+  const db = new DatabaseSync(join(data, 'workspace.sqlite'));
+  db.exec(`PRAGMA journal_mode=WAL;
+    CREATE TABLE IF NOT EXISTS workspace (id INTEGER PRIMARY KEY CHECK (id=1), data TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, member TEXT NOT NULL, expires INTEGER NOT NULL);`);
+  const dbState = db.prepare('SELECT data FROM workspace WHERE id=1');
+  const saveState = db.prepare('INSERT INTO workspace VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET data=excluded.data');
+  const state = JSON.parse(dbState.get()?.data || '{"revision":0,"messages":[],"tasks":[],"jobs":[]}');
+  const runner = await runnerFactory(data, runnerOptions);
+  const subscribers = new Map();
+  const controllers = new Map();
+  const inflight = new Set();
+  let closing = false;
+
+  function message(actor, text, taskId = null, link = null) {
+    state.messages.push({ id: randomUUID(), actor, text, taskId, link, at: now() });
+  }
+
+  function view() {
+    return {
+      revision: state.revision,
+      project: runner.label,
+      codexReady: runner.authReady,
+      members: members.map(({ id, name }) => ({ id, name })),
+      messages: state.messages,
+      tasks: state.tasks.map(({ thread, askThread, ...task }) => task),
+      jobs: state.jobs.map(({ requestId, requirement, question, patch, ...job }) => job)
+    };
+  }
+
+  function save() {
+    state.revision++;
+    saveState.run(JSON.stringify(state));
+    const event = `id: ${state.revision}\nevent: workspace\ndata: ${JSON.stringify(view())}\n\n`;
+    for (const [stream] of subscribers) {
+      if (stream.writableLength > 512_000) stream.end();
+      else stream.write(event);
+    }
+  }
+
+  for (const job of state.jobs.filter(job => ['running', 'stopping'].includes(job.status))) {
+    job.status = 'interrupted';
+    job.finished = now();
+    job.error = '执行服务已重启，工作区已保留。请检查后重试。';
+  }
+  save();
+
+  function finish(job, task, result) {
+    Object.assign(job, result);
+    job.finished = now();
+    if (job.type === 'ask') {
+      message('codex', result.reply || 'Codex 已完成分析。', task.id);
+    } else if (job.type === 'code') {
+      task.snapshot = job.id;
+      task.implementedVersion = job.version;
+      task.test = null;
+      message('codex', result.reply || '实现完成，可以查看差异。', task.id);
+      message('system', `「${task.title}」实现完成，可以运行测试。`, null, task.id);
+    } else {
+      task.snapshot = job.id;
+      task.test = job.id;
+      message('system', result.passed ? '测试通过，可以发起审查。' : `测试失败（退出码 ${result.exitCode ?? '未知'}），请查看输出。`, task.id);
+    }
+  }
+
+  async function execute(job, task, controller) {
+    try {
+      const result = await runner.run(task, job, update => {
+        if (update.thread) task[job.type === 'ask' ? 'askThread' : 'thread'] = update.thread;
+        if (update.progress) job.progress = update.progress;
+        save();
+      }, controller.signal);
+      job.status = job.type === 'test' && !result.passed ? 'failed' : 'completed';
+      finish(job, task, result);
+    } catch (error) {
+      job.status = controller.signal.aborted ? 'interrupted' : 'failed';
+      job.finished = now();
+      job.error = String(error.message).slice(0, 1_500);
+      message('system', `${jobNames[job.type]}${job.status === 'failed' ? '失败' : '已停止'}。`, job.taskId);
+    } finally {
+      controllers.delete(job.id);
+      save();
+      pump();
+    }
+  }
+
+  function pump() {
+    if (closing) return;
+    for (const job of state.jobs) {
+      if (controllers.size >= 3) break;
+      if (job.status !== 'queued' || state.jobs.some(other => other.taskId === job.taskId && ['running', 'stopping'].includes(other.status))) continue;
+      const task = state.tasks.find(task => task.id === job.taskId);
+      const controller = new AbortController();
+      controllers.set(job.id, controller);
+      job.status = 'running';
+      job.started = now();
+      if (job.type !== 'ask') task.test = null;
+      save();
+      const run = execute(job, task, controller);
+      inflight.add(run);
+      run.finally(() => inflight.delete(run));
+    }
+  }
+
+  const files = new Map([['/', ['index.html', 'text/html']], ['/app.js', ['app.js', 'text/javascript']], ['/styles.css', ['styles.css', 'text/css']]]);
+  const headers = {
+    'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff',
+    'referrer-policy': 'no-referrer',
+    'content-security-policy': "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+  };
+  const json = (res, status, value, extra) => {
+    res.writeHead(status, { ...headers, 'content-type': 'application/json; charset=utf-8', ...extra });
+    res.end(JSON.stringify(value));
+  };
+
+  function session(req) {
+    const raw = /(?:^|;\s*)aingroup=([\w-]+)/.exec(req.headers.cookie || '')?.[1];
+    return raw && hash(raw).toString('hex');
+  }
+
+  function taskFor(id) {
+    const task = state.tasks.find(task => task.id === id);
+    if (!task) throw new RequestError(404, '找不到任务。');
+    return task;
+  }
+
+  function latestTest(task) {
+    return state.jobs.find(job => job.id === task.test && job.version === task.version && job.passed);
+  }
+
+  const reviewsInProgress = new Set();
+
+  async function action(path, body, user) {
+    if (path === '/api/messages') {
+      if (body.taskId) taskFor(body.taskId);
+      message(user.id, required(body.text, 4_000, '消息'), body.taskId || null);
+      return {};
+    }
+    if (path === '/api/tasks') {
+      const id = randomUUID();
+      const task = { id, number: state.tasks.length + 1, title: required(body.title, 100, '任务名称'), draft: required(body.draft, 4_000, '验收条件'), owner: user.id, created: now(), branch: `aingroup/${id}`, base: runner.base, version: 0, reviews: [] };
+      state.tasks.push(task);
+      message(user.id, `创建任务「${task.title}」。`, null, id);
+      return { id };
+    }
+    if (path === '/api/confirm') {
+      const task = taskFor(body.taskId);
+      if (body.version !== task.version) throw new RequestError(409, '需求已更新，请查看最新版本后确认。');
+      task.requirement = required(body.requirement, 4_000, '验收条件');
+      task.version++;
+      task.confirmedBy = user.id;
+      task.test = null;
+      message(user.id, `已确认需求 v${task.version}\n${task.requirement}`, task.id);
+      return {};
+    }
+    if (path === '/api/jobs') {
+      const task = taskFor(body.taskId);
+      if (!Object.hasOwn(jobNames, body.type)) throw new RequestError(400, '不支持的操作。');
+      const requestId = required(body.requestId, 80, '请求 ID');
+      const prior = state.jobs.find(job => job.requestId === requestId && job.actor === user.id);
+      if (prior) return { id: prior.id };
+      if (body.type !== 'test' && !runner.authReady) throw new RequestError(409, '执行机未配置 Codex 凭证。');
+      if (body.type !== 'ask' && !task.version) throw new RequestError(409, '请先确认需求。');
+      if (body.type === 'test' && task.implementedVersion !== task.version) throw new RequestError(409, '请先实现当前确认的需求版本。');
+      if (reviewsInProgress.has(task.id)) throw new RequestError(409, '正在保存审查记录，请稍后重试。');
+      if (body.type !== 'ask' && state.jobs.some(job => active(job) && job.taskId === task.id && job.type !== 'ask')) throw new RequestError(409, '此任务已有实现或测试正在执行。');
+      const job = { id: randomUUID(), requestId, taskId: task.id, type: body.type, actor: user.id, status: 'queued', created: now(), version: task.version, requirement: task.requirement, question: body.type === 'ask' ? required(body.question, 4_000, '问题') : undefined };
+      state.jobs.push(job);
+      message(user.id, `${jobNames[job.type]}${job.question ? `\n${job.question}` : ` · 需求 v${job.version}`}`, task.id);
+      return { id: job.id };
+    }
+    if (path === '/api/stop') {
+      const job = state.jobs.find(job => job.id === body.jobId);
+      if (!job || !active(job)) throw new RequestError(409, '执行已结束。');
+      if (job.actor !== user.id && taskFor(job.taskId).owner !== user.id) throw new RequestError(403, '由发起人或任务负责人停止执行。');
+      job.status = controllers.has(job.id) ? 'stopping' : 'interrupted';
+      if (job.status === 'interrupted') job.finished = now();
+      controllers.get(job.id)?.abort();
+      return {};
+    }
+    if (path === '/api/reviews') {
+      const task = taskFor(body.taskId);
+      const test = latestTest(task);
+      if (!test || reviewsInProgress.has(task.id) || state.jobs.some(job => job.taskId === task.id && active(job))) throw new RequestError(409, '请等当前执行结束，并确认最新版测试通过。');
+      if (task.reviews.some(review => review.evidence === test.id)) throw new RequestError(409, '该版本已经发起审查。');
+      reviewsInProgress.add(task.id);
+      try {
+        const current = await runner.snapshot(task);
+        if (current.digest !== test.digest || latestTest(task)?.id !== test.id || state.jobs.some(job => job.taskId === task.id && active(job))) throw new RequestError(409, '工作区或需求已更新，请重新测试。');
+        const pr = body.pr ? required(body.pr, 500, 'PR 链接') : '';
+        if (pr && !/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+\/?$/.test(pr)) throw new RequestError(400, '请输入 GitHub PR 的 HTTPS 链接。');
+        const review = { id: randomUUID(), actor: user.id, evidence: test.id, pr, at: now(), version: task.version };
+        task.reviews.push(review);
+        message(user.id, `已发起「${task.title}」审查，测试通过。`, null, task.id);
+        message(user.id, `已发起审查 · 需求 v${task.version}`, task.id);
+        return { id: review.id };
+      } finally { reviewsInProgress.delete(task.id); }
+    }
+    throw new RequestError(404, '找不到该操作。');
+  }
+
+  const server = createServer(async (req, res) => {
+    try {
+      const path = new URL(req.url, 'http://localhost').pathname;
+      const origin = publicOrigin || `http://${req.headers.host}`;
+      const cookies = `Path=/; HttpOnly; SameSite=Strict${origin.startsWith('https:') ? '; Secure' : ''}`;
+      if (req.method === 'GET' && files.has(path)) {
+        const [file, type] = files.get(path);
+        res.writeHead(200, { ...headers, 'content-type': `${type}; charset=utf-8` });
+        return res.end(readFileSync(join(root, 'public', file)));
+      }
+      if (req.method === 'POST' && ((req.headers.origin && req.headers.origin !== origin) || req.headers['sec-fetch-site'] === 'cross-site')) throw new RequestError(403, '请求来源无效。');
+      const sessionId = session(req);
+      if (req.method === 'POST' && path === '/api/login') {
+        const { code } = await readBody(req);
+        const candidate = hash(required(code, 120, '登录码'));
+        const user = members.find(member => timingSafeEqual(candidate, hash(member.code)));
+        if (!user) throw new RequestError(401, '登录码无效。');
+        const raw = token();
+        db.prepare('DELETE FROM sessions WHERE expires < ? OR token = ?').run(Date.now(), sessionId || '');
+        db.prepare('INSERT INTO sessions VALUES (?, ?, ?)').run(hash(raw).toString('hex'), user.id, Date.now() + cookieAge * 1000);
+        return json(res, 200, { me: user.id, ...view() }, { 'set-cookie': `aingroup=${raw}; Max-Age=${cookieAge}; ${cookies}` });
+      }
+      const logged = sessionId && db.prepare('SELECT member, expires FROM sessions WHERE token=? AND expires>?').get(sessionId, Date.now());
+      const user = logged && members.find(member => member.id === logged.member);
+      if (!user) throw new RequestError(401, '请先使用成员登录码登录。');
+      if (req.method === 'POST' && path === '/api/logout') {
+        db.prepare('DELETE FROM sessions WHERE token=?').run(sessionId);
+        for (const [stream, info] of subscribers) if (info.sessionId === sessionId) stream.end();
+        return json(res, 200, {}, { 'set-cookie': `aingroup=; Max-Age=0; ${cookies}` });
+      }
+      if (req.method === 'GET' && path === '/api/workspace') return json(res, 200, { me: user.id, ...view() });
+      if (req.method === 'GET' && path === '/api/events') {
+        res.writeHead(200, { ...headers, 'content-type': 'text/event-stream; charset=utf-8', 'x-accel-buffering': 'no' });
+        subscribers.set(res, { sessionId, expires: logged.expires });
+        res.on('close', () => subscribers.delete(res));
+        return res.write(`id: ${state.revision}\nevent: workspace\ndata: ${JSON.stringify(view())}\n\n`);
+      }
+      if (req.method === 'GET' && path === '/api/diff') {
+        const id = new URL(req.url, 'http://localhost').searchParams.get('job');
+        const job = state.jobs.find(job => job.id === id && typeof job.patch === 'string');
+        if (!job) throw new RequestError(404, '没有可查看的差异。');
+        return json(res, 200, { patch: job.patch });
+      }
+      if (req.method === 'POST') {
+        const result = await action(path, await readBody(req), user);
+        save();
+        pump();
+        return json(res, 200, result);
+      }
+      throw new RequestError(404, '找不到页面。');
+    } catch (error) {
+      if (!res.headersSent && !res.destroyed) {
+        if (!error.status) console.error(error);
+        json(res, error.status || 500, { error: error.status ? error.message : '执行服务暂时出错。' });
+      }
+    }
+  });
+
+  const heartbeat = setInterval(() => {
+    for (const [stream, info] of subscribers) {
+      if (info.expires <= Date.now() || stream.writableLength > 512_000) stream.end();
+      else stream.write(': ping\n\n');
+    }
+  }, 15_000).unref();
+  await new Promise((ready, reject) => { server.once('error', reject); server.listen(port, host, ready); });
+  pump();
+  return {
+    url: `http://${host}:${server.address().port}`,
+    async close() {
+      closing = true;
+      clearInterval(heartbeat);
+      for (const [stream] of subscribers) stream.end();
+      for (const controller of controllers.values()) controller.abort();
+      await Promise.all([new Promise((ready, reject) => server.close(err => err ? reject(err) : ready())), ...inflight]);
+      db.close();
+    }
+  };
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  if (process.argv.includes('--invites')) {
+    for (const member of membersFor(defaultData)) console.log(`${member.name}\t${member.code}`);
+  } else {
+    const app = await start({ port: Number(process.env.AINGROUP_PORT || '4310') });
+    console.log(`AInGroup · ${app.url} · 获取成员登录码：npm run invite`);
+    for (const name of ['SIGINT', 'SIGTERM']) process.once(name, () => app.close().catch(console.error));
+  }
+}
