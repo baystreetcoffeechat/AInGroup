@@ -64,7 +64,7 @@ try {
       child.once('close', resolve);
     });
     child.stdin.on('error', () => {});
-    child.stdin.end(task.prompt + '\n\n请在单独的分支上提交，创建 PR 后停下。不要推送到默认分支或合并 PR。');
+    child.stdin.end(task.prompt + '\n\n请仅修改满足已确认需求所需的文件，不要读取或披露凭证。请在单独的分支上提交，创建 PR 后停下。不要推送到默认分支或合并 PR。');
     let completed = false;
     const reading = (async () => {
       for await (const line of createInterface({ input: child.stdout })) {
