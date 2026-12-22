@@ -1,6 +1,15 @@
 # AInGroup MVP
 
-三位成员通过浏览器进入同一个开发群。每个人都可以确认需求、派 Codex 实现、运行测试并发起审查。聊天和执行状态会同步到其他成员的浏览器。
+三位项目成员通过浏览器进入同一个开发群，各自确认需求、提交任务并发起审查。第四位执行负责人用自己的 ChatGPT 账号在 Codex Cloud 执行，PR 和 GitHub Actions 测试状态同步到群聊。
+
+## Codex Cloud 与群聊
+
+1. 管理员用 GitHub 登录，在「成员」里添加另外两位「项目成员」和一位「执行负责人」。执行负责人用有 App 仓库访问权限的 GitHub 账号连接自己的 Codex Cloud 环境。
+2. 项目成员在任务详情确认需求，点击「提交到执行队列」。队列保留当前版本的验收条件和最近的任务讨论。
+3. 执行负责人点击「领取任务」，复制说明，在 [Codex Cloud](https://chatgpt.com/codex) 选择 App 仓库并开始执行。创建 PR 时，在正文保留完整的 `AInGroup-Task: …` 独立一行。
+4. PR 和后端测试自动同步。Render Free 休眠时，服务会在唤醒后补同步。成员可查看 PR、测试日志，并在当前提交测试通过后点击「发起审查」，在群里生成一条审查通知。
+
+Render Blueprint 设置 `AINGROUP_EXECUTOR=codex-cloud` 和目标仓库 `AINGROUP_TARGET_REPO`。在 Render 的 **Environment** 添加 `AINGROUP_PR_READ_TOKEN`。使用仅限 App 仓库的 GitHub fine-grained token，权限为 **Pull requests → Read** 和 **Actions → Read**。App 默认分支安装 `.github/workflows/aingroup-pr-tests.yml`，由 PR 事件触发，针对 PR 的当前提交运行 `backend_js` 测试。Render 上的 `/healthz` 显示 `executor: codex-cloud` 和 `syncReady: true` 时，代表应用已载入同步凭证。
 
 ## 本机试用
 
@@ -57,7 +66,9 @@ npm start
 
 Postgres 保存聊天、会话、需求、测试输出、已完成改动的补丁和审查记录。Render 休眠仍会带来冷启动。配置下方的 GitHub Actions 执行器后，正在运行的云端任务可在 Render 重启后继续回传结果。
 
-### GitHub Actions 执行器
+### GitHub Actions API 执行器
+
+部署使用 API 直接执行时，将 `AINGROUP_EXECUTOR` 从 Blueprint 中移除，配置下列执行器。
 
 1. 创建一个团队私有执行仓库，并将下列文件放在其默认分支。AInGroup 的公开仓库继续用于部署 Web 界面。
 

@@ -7,6 +7,7 @@ import { makeRunner } from './runner.mjs';
 import { openStorage } from './storage.mjs';
 import { cookieValue, createGitHubAuth, githubFromEnv, loginPattern } from './github-auth.mjs';
 import { actionsFromEnv, digestPatch, makeActionsRunner, patchLimit, runPattern } from './actions-runner.mjs';
+import { cloudFromEnv, makeCloudSync, markerFor } from './cloud-sync.mjs';
 
 const root = fileURLToPath(new URL('.', import.meta.url));
 const defaultData = resolve(process.env.AINGROUP_DATA || join(root, '.aingroup'));
@@ -67,7 +68,7 @@ async function readBody(req, limit = 32_000) {
   } catch { throw new RequestError(400, '请求格式错误。'); }
 }
 
-export async function start({ data = defaultData, host = '127.0.0.1', port = 4310, publicOrigin = process.env.AINGROUP_ORIGIN, databaseUrl = process.env.DATABASE_URL, githubConfig = githubFromEnv(), actionsConfig = actionsFromEnv(), runnerOptions, runnerFactory = makeRunner } = {}) {
+export async function start({ data = defaultData, host = '127.0.0.1', port = 4310, publicOrigin = process.env.AINGROUP_ORIGIN, databaseUrl = process.env.DATABASE_URL, githubConfig = githubFromEnv(), actionsConfig = actionsFromEnv(), cloudConfig = cloudFromEnv(), runnerOptions, runnerFactory = makeRunner } = {}) {
   const loopback = ['127.0.0.1', '::1', 'localhost'].includes(host);
   if (publicOrigin) {
     const parsed = new URL(publicOrigin);
@@ -76,7 +77,9 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
     throw new Error('云端监听需要配置 AINGROUP_ORIGIN。');
   }
   const github = githubConfig && createGitHubAuth(githubConfig);
-  const actions = actionsConfig && makeActionsRunner(actionsConfig);
+  const cloud = cloudConfig && makeCloudSync(cloudConfig);
+  if (cloud && !github) throw new Error('Codex Cloud 模式需要 GitHub 登录。');
+  const actions = !cloud && actionsConfig && makeActionsRunner(actionsConfig);
   if (databaseUrl && !loopback && !github && !process.env.AINGROUP_MEMBERS) throw new Error('请为云端部署配置 GitHub 登录。');
   const protectedCookies = Boolean(github && publicOrigin);
   const sessionCookie = protectedCookies ? '__Host-aingroup' : 'aingroup';
@@ -104,6 +107,7 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
   const subscribers = new Map();
   const controllers = new Map();
   const inflight = new Set();
+  const executor = cloud ? 'codex-cloud' : actions ? 'github-actions' : runner.authReady ? 'local' : 'unconfigured';
   let closing = false;
   let storeError;
   let writes = Promise.resolve();
@@ -116,13 +120,16 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
   function view() {
     return {
       revision: state.revision,
-      project: actions?.target || runner.label,
+      project: cloud?.repo || actions?.target || runner.label,
       codexReady: Boolean(actions || runner.authReady),
-      executor: actions ? 'github-actions' : runner.authReady ? 'local' : 'unconfigured',
-      members: members.map(({ id, name, login, active }) => ({ id, name, login, active })),
+      executor,
+      syncReady: cloud?.ready,
+      members: members.map(({ id, name, login, active, role }) => ({ id, name, login, active, role })),
       managedBy: github?.owner,
       messages: state.messages,
-      tasks: state.tasks.map(({ thread, askThread, ...task }) => task),
+      tasks: state.tasks.map(({ thread, askThread, handoffs, ...task }) => ({
+        ...task, handoffs: handoffs?.map(({ prompt, ...handoff }) => handoff)
+      })),
       jobs: state.jobs.map(({ requestId, requirement, question, patch, ...job }) => job)
     };
   }
@@ -160,7 +167,7 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
 
   const checkpointFor = task => state.jobs.find(job => job.id === task.snapshot);
 
-  for (const job of state.jobs.filter(job => (job.execution === 'github-actions' ? !actions && active(job) : ['running', 'stopping'].includes(job.status)))) {
+  for (const job of state.jobs.filter(job => (job.execution === 'github-actions' ? !actions && active(job) : ['running', 'stopping'].includes(job.status) || cloud && job.status === 'queued'))) {
     job.status = 'interrupted';
     job.finished = now();
     job.error = '执行服务已重启，工作区已保留。请检查后重试。';
@@ -308,7 +315,7 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
   }
 
   function pump() {
-    if (closing || storeError) return;
+    if (cloud || closing || storeError) return;
     for (const job of state.jobs) {
       if (state.jobs.filter(other => ['running', 'stopping'].includes(other.status)).length >= 3) break;
       if (job.status !== 'queued' || state.jobs.some(other => other.taskId === job.taskId && ['running', 'stopping'].includes(other.status))) continue;
@@ -391,6 +398,39 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
   }
 
   const reviewsInProgress = new Set();
+  const currentHandoff = task => task.handoffs?.findLast(item => item.version === task.version);
+  const canReviewPR = item => item?.pr?.state === 'open' && !item.pr.draft && item.test?.status === 'passed';
+  let cloudSync;
+
+  function applySnapshot(task, item, result) {
+    if (currentHandoff(task) !== item) return false;
+    const prChanged = JSON.stringify(item.pr) !== JSON.stringify(result.pr);
+    const testChanged = JSON.stringify(item.test) !== JSON.stringify(result.test) || item.pr?.sha !== result.pr.sha;
+    if (!prChanged && !testChanged) return false;
+    if (prChanged) message('system', `GitHub PR #${result.pr.number} · ${result.pr.merged ? '已合并' : result.pr.state === 'closed' ? '已关闭' : result.pr.draft ? '草稿' : '已同步'} · ${result.pr.sha.slice(0, 8)}`, task.id);
+    if (testChanged && ['passed', 'failed'].includes(result.test.status)) {
+      message('system', `PR #${result.pr.number} · ${result.pr.sha.slice(0, 8)} · 后端测试${result.test.status === 'passed' ? '通过' : '未通过'}。`, task.id);
+      message('system', `「${task.title}」后端测试${result.test.status === 'passed' ? '通过' : '未通过'}。`, null, task.id);
+    }
+    Object.assign(item, result);
+    return true;
+  }
+
+  function syncCloud() {
+    if (!cloud?.ready || closing || storeError) return;
+    cloudSync ??= (async () => {
+      const candidates = state.tasks.map(task => ({ task, item: currentHandoff(task) }))
+        .filter(({ item }) => item?.claimedAt && !item.pr?.merged);
+      const unlinked = candidates.filter(({ item }) => !item.pr).map(({ item }) => item);
+      const found = unlinked.length ? await cloud.discover(unlinked) : new Map();
+      for (const { task, item } of candidates) {
+        const matches = found.get(item.id);
+        const number = item.pr?.number || (matches?.length === 1 ? matches[0] : null);
+        if (number && applySnapshot(task, item, await cloud.snapshot(number))) await save();
+      }
+    })().finally(() => { cloudSync = null; });
+    return cloudSync;
+  }
 
   async function action(path, body, user) {
     if (path === '/api/members/invite' || path === '/api/members/remove') {
@@ -410,13 +450,15 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
       if (!profile) throw new RequestError(404, '找不到这个 GitHub 用户。');
       const existing = members.find(member => member.id === profile.id);
       if (existing?.active) throw new RequestError(409, '这个账号已经在工作区。');
-      if (members.filter(member => member.active).length >= 3) throw new RequestError(409, '此工作区已有三位成员。');
+      const role = cloud && body.role === 'executor' ? 'executor' : 'member';
+      const hasRoom = () => members.filter(member => member.active && (member.role || 'member') === role).length < (role === 'executor' ? 1 : 3);
+      if (!hasRoom()) throw new RequestError(409, role === 'executor' ? '此工作区已有执行负责人。' : '此工作区已有三位成员。');
       if (existing) {
         await store.deleteMemberSessions(profile.id);
-        if (existing.active || members.filter(member => member.active).length >= 3) throw new RequestError(409, '名单已更新，请查看后重试。');
-        Object.assign(existing, profile, { active: true });
+        if (existing.active || !hasRoom()) throw new RequestError(409, '名单已更新，请查看后重试。');
+        Object.assign(existing, profile, { active: true, role });
       } else {
-        members.push({ ...profile, active: true });
+        members.push({ ...profile, active: true, role });
       }
       return {};
     }
@@ -426,6 +468,7 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
       return {};
     }
     if (path === '/api/tasks') {
+      if (cloud && user.role === 'executor') throw new RequestError(403, '由项目成员创建任务。');
       const id = randomUUID();
       const task = { id, number: state.tasks.length + 1, title: required(body.title, 100, '任务名称'), draft: required(body.draft, 4_000, '验收条件'), owner: user.id, created: now(), branch: `aingroup/${id}`, base: actions?.base || runner.base, target: actions?.target, version: 0, reviews: [] };
       state.tasks.push(task);
@@ -433,6 +476,7 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
       return { id };
     }
     if (path === '/api/confirm') {
+      if (cloud && user.role === 'executor') throw new RequestError(403, '由项目成员确认需求。');
       const task = taskFor(body.taskId);
       if (body.version !== task.version) throw new RequestError(409, '需求已更新，请查看最新版本后确认。');
       task.requirement = required(body.requirement, 4_000, '验收条件');
@@ -442,7 +486,47 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
       message(user.id, `已确认需求 v${task.version}\n${task.requirement}`, task.id);
       return {};
     }
+    if (cloud && path.startsWith('/api/cloud/')) {
+      const task = taskFor(body.taskId);
+      const item = currentHandoff(task);
+      if (body.version !== task.version || !task.version) throw new RequestError(409, '请查看当前版本并确认需求。');
+      if (path === '/api/cloud/submit') {
+        if (user.role === 'executor') throw new RequestError(403, '由项目成员提交需求。');
+        if (item) return { id: item.id };
+        const id = randomUUID();
+        const context = state.messages.filter(entry => entry.taskId === task.id && entry.actor.startsWith('github-'))
+          .slice(-20).map(entry => entry.text).join('\n\n');
+        const prompt = [
+          `仓库：${cloud.repo}`, `任务：APP-${task.number} ${task.title} · 需求 v${task.version}`,
+          `已确认的验收条件（以此为准）：\n${task.requirement}`,
+          context && `群聊上下文：\n${context}`,
+          '请实现需求并提交一个面向默认分支的 GitHub PR。在 PR 正文中保留下面这行，并确认 PR 已创建。',
+          markerFor(id)
+        ].filter(Boolean).join('\n\n');
+        (task.handoffs ??= []).push({ id, version: task.version, submittedBy: user.id, submittedAt: now(), prompt });
+        message(user.id, `已提交需求 v${task.version}，等待执行负责人领取。`, task.id);
+        message(user.id, `「${task.title}」等待执行负责人领取。`, null, task.id);
+        return { id };
+      }
+      if (!item) throw new RequestError(409, '请先把此版本提交到执行队列。');
+      if (path === '/api/cloud/claim') {
+        if (user.role !== 'executor') throw new RequestError(403, '只有执行负责人可以领取。');
+        if (item.claimedBy === user.id) return { prompt: item.prompt };
+        if (item.pr || members.some(member => member.id === item.claimedBy && member.active)) throw new RequestError(409, '该任务已被领取。');
+        item.claimedBy = user.id;
+        item.claimedAt ??= now();
+        message(user.id, `已领取需求 v${task.version}，将在 Codex Cloud 执行。`, task.id);
+        return { prompt: item.prompt };
+      }
+      if (path === '/api/cloud/sync') {
+        if (!cloud.ready) throw new RequestError(409, 'GitHub 同步凭证尚未配置。');
+        try { await syncCloud(); }
+        catch { throw new RequestError(502, '暂时无法读取 GitHub PR 或测试状态，请稍后重试。'); }
+        return {};
+      }
+    }
     if (path === '/api/jobs') {
+      if (cloud) throw new RequestError(409, '请提交任务，由执行负责人使用 Codex Cloud。');
       const task = taskFor(body.taskId);
       if (!Object.hasOwn(jobNames, body.type)) throw new RequestError(400, '不支持的操作。');
       const requestId = required(body.requestId, 80, '请求 ID');
@@ -475,6 +559,20 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
     }
     if (path === '/api/reviews') {
       const task = taskFor(body.taskId);
+      if (cloud) {
+        if (user.role === 'executor') throw new RequestError(403, '由项目成员发起审查。');
+        const item = currentHandoff(task);
+        if (!cloud.ready || !item?.pr || body.sha !== item.pr.sha) throw new RequestError(409, '请同步当前版本的 PR 和测试状态。');
+        try { await syncCloud(); }
+        catch { throw new RequestError(502, '暂时无法核对 GitHub 测试状态，请稍后重试。'); }
+        if (currentHandoff(task) !== item || body.sha !== item.pr.sha || !canReviewPR(item)) throw new RequestError(409, '请确认当前 PR 可审查且最新版后端测试已通过。');
+        if (task.reviews.some(review => review.handoff === item.id && review.sha === item.pr.sha)) throw new RequestError(409, '该提交已经发起审查。');
+        const review = { id: randomUUID(), actor: user.id, handoff: item.id, sha: item.pr.sha, pr: item.pr.url, run: item.test.url, at: now(), version: task.version };
+        task.reviews.push(review);
+        message(user.id, `已发起「${task.title}」审查（PR #${item.pr.number}）。`, null, task.id);
+        message(user.id, `已发起审查 · 需求 v${task.version} · ${item.pr.sha.slice(0, 8)}`, task.id);
+        return { id: review.id };
+      }
       const test = latestTest(task);
       if (!test || reviewsInProgress.has(task.id) || state.jobs.some(job => job.taskId === task.id && active(job))) throw new RequestError(409, '请等当前执行结束，并确认最新版测试通过。');
       if (task.reviews.some(review => review.evidence === test.id)) throw new RequestError(409, '该版本已经发起审查。');
@@ -504,7 +602,7 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
       const path = requestUrl.pathname;
       const origin = publicOrigin || `http://${req.headers.host}`;
       const cookies = `Path=/; HttpOnly${origin.startsWith('https:') ? '; Secure' : ''}`;
-      if (req.method === 'GET' && path === '/healthz') return json(res, storeError ? 503 : 200, { ok: !storeError, executor: actions ? 'github-actions' : runner.authReady ? 'local' : 'unconfigured' });
+      if (req.method === 'GET' && path === '/healthz') return json(res, storeError ? 503 : 200, { ok: !storeError, executor, syncReady: cloud?.ready });
       if (req.method === 'GET' && files.has(path)) {
         const [file, type] = files.get(path);
         res.writeHead(200, { ...headers, 'content-type': `${type}; charset=utf-8` });
@@ -589,24 +687,30 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
     inflight.add(check);
     check.finally(() => inflight.delete(check));
   }, 30_000).unref();
+  const cloudPoll = cloud?.ready && setInterval(() => {
+    syncCloud()?.catch(error => console.error('Codex Cloud GitHub sync failed.', error.message));
+  }, 45_000).unref();
   try {
     await new Promise((ready, reject) => { server.once('error', reject); server.listen(port, host, ready); });
   } catch (error) {
     clearInterval(heartbeat);
     clearInterval(reconciler);
+    clearInterval(cloudPoll);
     await store.close();
     throw error;
   }
   pump();
+  syncCloud()?.catch(error => console.error('Codex Cloud GitHub sync failed.', error.message));
   return {
     url: `http://${host}:${server.address().port}`,
     async close() {
       closing = true;
       clearInterval(heartbeat);
       clearInterval(reconciler);
+      clearInterval(cloudPoll);
       for (const [stream] of subscribers) endStream(stream);
       for (const controller of controllers.values()) controller.abort();
-      await Promise.all([new Promise((ready, reject) => server.close(err => err ? reject(err) : ready())), ...inflight]);
+      await Promise.all([new Promise((ready, reject) => server.close(err => err ? reject(err) : ready())), ...inflight, cloudSync?.catch(() => {})]);
       await writes;
       await store.close();
     }

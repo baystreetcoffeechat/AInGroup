@@ -5,6 +5,11 @@ const parser = new URLSearchParams(location.hash.slice(1));
 const jobNames = { ask: 'Codex 问答', code: 'Codex 实现', test: '测试' };
 const jobStatuses = { queued: '排队中', running: '运行中', stopping: '停止中', completed: '已完成', failed: '失败', interrupted: '已中止' };
 const busy = job => ['queued', 'running', 'stopping'].includes(job.status);
+const cloudMode = () => state.executor === 'codex-cloud';
+const isExecutor = () => state.members.find(member => member.id === me)?.role === 'executor';
+const handoffFor = task => task.handoffs?.findLast(item => item.version === task.version);
+const githubLink = (url, label) => `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${label} ↗</a>`;
+const cloudTest = { waiting: '等待测试启动', pending: '测试中', passed: '后端测试通过', failed: '后端测试未通过' };
 let selected = parser.get('task');
 let state, me, source, dialogSubmit, toastTimer;
 let lastChannel, lastMessage;
@@ -43,6 +48,16 @@ function activeTask() {
 }
 
 function taskStatus(task) {
+  if (cloudMode()) {
+    const item = handoffFor(task);
+    if (item?.pr?.merged) return ['PR 已合并', 'good'];
+    if (item?.pr?.state === 'closed') return ['PR 已关闭', ''];
+    if (item?.pr && task.reviews.some(review => review.handoff === item.id && review.sha === item.pr.sha)) return ['待审查', 'good'];
+    if (item?.test) return [cloudTest[item.test.status], item.test.status === 'passed' ? 'good' : item.test.status === 'failed' ? 'bad' : 'busy'];
+    if (item?.claimedBy && state.members.some(member => member.id === item.claimedBy && member.active)) return ['等待 Codex PR', 'busy'];
+    if (item) return ['待领取', 'busy'];
+    return task.version ? ['待提交', ''] : ['待确认', ''];
+  }
   const jobs = state.jobs.filter(job => job.taskId === task.id);
   const test = jobs.find(job => job.id === task.test && job.version === task.version);
   if (jobs.some(busy)) return ['执行中', 'busy'];
@@ -50,6 +65,33 @@ function taskStatus(task) {
   if (test) return test.passed ? ['测试通过', 'good'] : ['测试失败', 'bad'];
   if (task.implementedVersion === task.version) return ['待测试', ''];
   return task.version ? ['待实现', ''] : ['待确认', ''];
+}
+
+function cloudDetails(task) {
+  const item = handoffFor(task);
+  const pr = item?.pr;
+  const test = item?.test;
+  const reviewExists = task.reviews.some(review => review.handoff === item?.id && review.sha === pr?.sha && pr);
+  const reviewReady = pr?.state === 'open' && !pr.draft && test?.status === 'passed' && state.syncReady;
+  return `<section><h3>Codex Cloud 执行</h3>
+    ${!state.syncReady ? '<p class="small">GitHub 同步尚待配置。</p>' : ''}
+    ${item?.submittedBy ? `<p class="small">${esc(displayName(item.submittedBy))} 提交了需求 v${item.version}</p>` : ''}
+    ${item?.claimedBy ? `<p class="small">${esc(displayName(item.claimedBy))} 已领取</p>` : ''}
+    <div class="detail-actions">
+      ${!item && !isExecutor() ? button('submit-cloud', '提交到执行队列', { primary: true, disabled: !task.version }) : ''}
+      ${item && !pr && isExecutor() ? button('claim-cloud', item.claimedBy === me ? '查看 Codex 任务说明' : '领取任务', { primary: true }) : ''}
+      ${item?.claimedAt && state.syncReady ? button('sync-cloud', '刷新 GitHub 状态') : ''}
+    </div>
+    ${pr ? `<p>${githubLink(pr.url, `打开 PR #${pr.number}`)} · <code>${esc(pr.sha.slice(0, 8))}</code></p>` : ''}
+    ${test ? `<p>${esc(cloudTest[test.status])}${test.url ? ` · ${githubLink(test.url, '测试日志')}` : ''}</p>` : ''}
+    </section>
+    <section><h3>审查</h3>
+    ${!isExecutor() ? button('review-cloud', '发起审查', { disabled: !reviewReady || reviewExists }) : ''}
+    ${[...task.reviews].reverse().map(review => `<div class="job"><strong>${esc(displayName(review.actor))}</strong> · v${review.version}
+      <p class="small">${review.handoff && review.handoff === item?.id && review.sha === pr?.sha ? '等待同伴审查' : '历史审查记录'}${review.sha ? ` · ${esc(review.sha.slice(0, 8))}` : ''}</p>
+      ${review.pr ? githubLink(review.pr, '打开关联 PR') : ''}
+      ${review.run ? ` · ${githubLink(review.run, '测试日志')}` : ''}
+      ${review.evidence ? button('log', '测试输出', { id: review.evidence, link: true }) + button('diff', '审查差异', { id: review.evidence, link: true }) : ''}</div>`).join('')}</section>`;
 }
 
 function jobCard(job, task) {
@@ -76,12 +118,12 @@ function details(task) {
   const executing = jobs.some(busy);
   const locked = jobs.some(job => busy(job) && job.type !== 'ask');
   return `<h2>任务详情 <span class="tag ${tone}">${status}</span></h2>
-    <dl><dt>负责人</dt><dd>${esc(displayName(task.owner))}</dd><dt>Git 基线</dt><dd><code>${esc(task.base.slice(0, 9))}</code></dd></dl>
+    <dl><dt>负责人</dt><dd>${esc(displayName(task.owner))}</dd>${!cloudMode() && task.base ? `<dt>Git 基线</dt><dd><code>${esc(task.base.slice(0, 9))}</code></dd>` : ''}</dl>
     <section><h3>验收条件 ${task.version ? `<span class="tag">v${task.version}</span>` : ''}</h3>
     <p class="requirement">${esc(task.requirement || task.draft)}</p>
     ${task.confirmedBy ? `<p class="small">${esc(displayName(task.confirmedBy))} 已确认</p>` : ''}
-    ${button('confirm', task.version ? '更新需求' : '确认需求', { primary: !task.version })}</section>
-    <section><h3>实现与验证</h3>${state.executor === 'github-actions' ? '<p class="small">在 GitHub Actions 上执行。</p>' : state.codexReady ? '' : '<p class="small">执行机尚未配置 Codex。</p>'}
+    ${!cloudMode() || !isExecutor() ? button('confirm', task.version ? '更新需求' : '确认需求', { primary: !task.version }) : ''}</section>
+    ${cloudMode() ? cloudDetails(task) : `<section><h3>实现与验证</h3>${state.executor === 'github-actions' ? '<p class="small">在 GitHub Actions 上执行。</p>' : state.codexReady ? '' : '<p class="small">执行机尚未配置 Codex。</p>'}
     <div class="detail-actions">${button('code', '派 Codex 实现', { primary: true, disabled: !task.version || locked || !state.codexReady })}
     ${button('test', '运行测试', { disabled: task.implementedVersion !== task.version || !task.version || locked })}
     ${task.snapshot ? button('diff', '查看差异', { id: task.snapshot }) : ''}</div></section>
@@ -89,7 +131,7 @@ function details(task) {
     ${[...task.reviews].reverse().map(review => `<div class="job"><strong>${esc(displayName(review.actor))}</strong> · v${review.version}
       <p class="small">${task.test === review.evidence ? '等待同伴审查' : '历史审查记录'}</p>
       ${button('log', '测试输出', { id: review.evidence, link: true })} · ${button('diff', '审查差异', { id: review.evidence, link: true })}
-      ${review.pr ? `<p><a href="${esc(review.pr)}" target="_blank" rel="noopener noreferrer">打开关联 PR ↗</a></p>` : ''}</div>`).join('')}</section>
+      ${review.pr ? `<p><a href="${esc(review.pr)}" target="_blank" rel="noopener noreferrer">打开关联 PR ↗</a></p>` : ''}</div>`).join('')}</section>`}
     ${jobs.length ? `<section><h3>执行记录</h3>${jobs.map(job => jobCard(job, task)).join('')}</section>` : ''}`;
 }
 
@@ -106,9 +148,10 @@ function render() {
   $('task-nav').innerHTML = state.tasks.map(item => `<button class="nav-item" data-action="task" data-id="${item.id}" aria-current="${item.id === task?.id ? 'page' : 'false'}"><span class="nav-num">${String(item.number).padStart(2, '0')}</span><span>${esc(item.title)}</span></button>`).join('');
   $('members').innerHTML = state.members.filter(member => member.active !== false).map(member => avatar(member.id)).join('');
   $('manage-members').hidden = state.managedBy !== me;
+  document.querySelector('[data-action="new"]').hidden = cloudMode() && isExecutor();
   $('me').innerHTML = `${avatar(me)} <strong>${esc(displayName(me))}</strong>`;
   if (lastChannel !== selected || lastMessage !== latest || !timeline.innerHTML) {
-    timeline.innerHTML = `${!task ? '<div class="intro"><span class="project-icon" aria-hidden="true">#</span><h2>项目群聊</h2><p>在这里讨论需求和查看任务进展。每位成员都可以创建任务、调用 Codex 并发起审查。</p></div>' : ''}
+    timeline.innerHTML = `${!task ? `<div class="intro"><span class="project-icon" aria-hidden="true">#</span><h2>项目群聊</h2><p>${cloudMode() ? '成员在群里确认需求、提交任务和发起审查。执行负责人领取后交给 Codex Cloud。' : '在这里讨论需求和查看任务进展。每位成员都可以创建任务、调用 Codex 并发起审查。'}</p></div>` : ''}
     ${messages.map(message => `<article class="message">${avatar(message.actor)}<div><header><strong>${esc(displayName(message.actor))}</strong><time datetime="${esc(message.at)}">${clock.format(new Date(message.at))}</time></header><p>${esc(message.text)}</p>${message.link ? button('task', '打开任务 →', { id: message.link, link: true }) : ''}</div></article>`).join('')}
     ${task && !messages.length ? '<p class="empty">任务讨论从这里开始。</p>' : ''}`;
     if (atEnd || lastChannel !== selected) timeline.scrollTop = timeline.scrollHeight;
@@ -118,7 +161,7 @@ function render() {
   $('details').innerHTML = details(task);
   $('message').placeholder = task ? '回复任务讨论…' : '发给项目群…';
   $('composer-context').textContent = task ? `APP-${task.number} 任务讨论` : '群聊消息';
-  $('ask').hidden = !task;
+  $('ask').hidden = !task || cloudMode();
   $('ask').disabled = !state.codexReady;
 }
 
@@ -236,10 +279,13 @@ document.addEventListener('click', async event => {
     if (action === 'logout') { await api('logout', {}); loginScreen(); }
     if (action === 'members') {
       const members = state.members.filter(member => member.active);
-      const hasRoom = members.length < 3;
-      const list = members.map(member => `<div class="member-row">${avatar(member.id)}<div><strong>${esc(member.name)}</strong><small>@${esc(member.login)}</small></div>${member.id === me ? '<span class="tag">管理员</span>' : button('remove-member', '撤销访问', { id: member.id })}</div>`).join('');
-      const field = '<label for="github-username">GitHub 用户名</label><input id="github-username" name="login" required maxlength="40" placeholder="例如 octocat"><p class="small">添加后，把本页网址发给队友，他们就能用 GitHub 登录。</p>';
-      openDialog(`工作区成员 · ${members.length}/3`, list + (hasRoom ? field : ''), hasRoom ? fields => api('members/invite', fields) : null, '添加成员');
+      const normalRoom = members.filter(member => member.role !== 'executor').length < 3;
+      const executorRoom = cloudMode() && !members.some(member => member.role === 'executor');
+      const hasRoom = normalRoom || executorRoom;
+      const list = members.map(member => `<div class="member-row">${avatar(member.id)}<div><strong>${esc(member.name)}</strong><small>@${esc(member.login)}${member.role === 'executor' ? ' · 执行负责人' : ''}</small></div>${member.id === me ? '<span class="tag">管理员</span>' : button('remove-member', '撤销访问', { id: member.id })}</div>`).join('');
+      const roles = cloudMode() ? `<label for="member-role">角色</label><select id="member-role" name="role">${normalRoom ? '<option value="member">项目成员</option>' : ''}${executorRoom ? '<option value="executor">执行负责人</option>' : ''}</select>` : '';
+      const field = '<label for="github-username">GitHub 用户名</label><input id="github-username" name="login" required maxlength="40" placeholder="例如 octocat">' + roles;
+      openDialog(`工作区成员 · ${members.length}/${cloudMode() ? 4 : 3}`, list + (hasRoom ? field : ''), hasRoom ? fields => api('members/invite', fields) : null, '添加成员');
     }
     if (action === 'remove-member') {
       control.disabled = true;
@@ -255,6 +301,31 @@ document.addEventListener('click', async event => {
       select(result.id);
     }, '创建任务');
     if (action === 'confirm') openDialog(task.version ? '更新需求' : '确认需求', `<label for="requirement">验收条件</label><textarea id="requirement" name="requirement" required rows="5" maxlength="4000">${esc(task.requirement || task.draft)}</textarea>`, fields => api('confirm', { ...fields, taskId: task.id, version: task.version }), '确认需求');
+    if (action === 'submit-cloud') openDialog('提交到执行队列', `<p class="requirement">${esc(task.requirement)}</p><p class="small">执行负责人将收到需求 v${task.version} 和最近的任务讨论。</p>`, () => api('cloud/submit', { taskId: task.id, version: task.version }), '提交任务');
+    if (action === 'claim-cloud') {
+      control.disabled = true;
+      try {
+        const { prompt } = await api('cloud/claim', { taskId: task.id, version: task.version });
+        openDialog('Codex 任务说明', `<p>在 Codex Cloud 选择 App 仓库，粘贴任务说明并发起执行。创建 PR 时，把任务标识保留在 PR 正文里。</p>
+          <textarea id="cloud-prompt" aria-label="Codex 任务说明" rows="12" readonly>${esc(prompt)}</textarea>
+          <div class="detail-actions">${button('copy-cloud', '复制任务说明')} ${githubLink('https://chatgpt.com/codex', '打开 Codex Cloud')}</div>`);
+      } finally { control.disabled = false; }
+    }
+    if (action === 'copy-cloud') {
+      const prompt = $('cloud-prompt');
+      prompt.select();
+      await navigator.clipboard.writeText(prompt.value);
+      notify('已复制任务说明。');
+    }
+    if (action === 'sync-cloud') {
+      control.disabled = true;
+      try { await api('cloud/sync', { taskId: task.id, version: task.version }); }
+      finally { control.disabled = false; }
+    }
+    if (action === 'review-cloud') {
+      const { pr } = handoffFor(task);
+      openDialog('发起审查', `<p>${githubLink(pr.url, `PR #${pr.number}`)} · <code>${esc(pr.sha.slice(0, 8))}</code></p><p>审查通知会发回项目群。</p>`, () => api('reviews', { taskId: task.id, sha: pr.sha }), '发起审查');
+    }
     if (action === 'ask') openDialog('问 Codex', `<label for="question">问题</label><textarea id="question" name="question" required rows="4" maxlength="4000">${esc($('message').value)}</textarea>`, fields => jobRequest(task, 'ask', fields), '发送问题');
     if (action === 'code') openDialog('派 Codex 实现', `<p class="requirement">${esc(task.requirement)}</p><p class="small">Codex 将在此任务的独立工作区处理需求 v${task.version}。</p>`, () => jobRequest(task, 'code'), '开始实现');
     if (action === 'test' || action === 'stop') {

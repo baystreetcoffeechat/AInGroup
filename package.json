@@ -9,7 +9,7 @@
   "scripts": {
     "start": "node server.mjs",
     "invite": "node server.mjs --invites",
-    "test": "node --test test/flow.test.mjs test/github.test.mjs test/actions.test.mjs"
+    "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
     "pg": "^8.23.1"

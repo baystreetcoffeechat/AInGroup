@@ -19,3 +19,9 @@ services:
         sync: false
       - key: AINGROUP_OWNER_GITHUB_ID
         sync: false
+      - key: AINGROUP_EXECUTOR
+        value: codex-cloud
+      - key: AINGROUP_TARGET_REPO
+        value: baystreetcoffeechat/application
+      - key: AINGROUP_PR_READ_TOKEN
+        sync: false
