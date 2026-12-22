@@ -238,7 +238,9 @@ function openContextPreview(preview, submit, mention = false) {
     return;
   }
   openDialog('派工预览', `<p>预计 ${preview.tokenCount.toLocaleString('zh-CN')} / ${budget} token · 包含 ${preview.included} 条近期消息${preview.omitted ? `，另有 ${preview.omitted} 条未纳入` : ''}</p>
-    <pre aria-label="Codex 任务说明">${esc(preview.prompt)}</pre>`, () => submit(preview.revision), mention ? '发送并指派' : '提交到执行队列');
+    <pre aria-label="Codex 任务说明">${esc(preview.prompt)}</pre>`, () => submit({
+      previewRevision: preview.revision, discussionThrough: preview.discussionThrough
+    }), mention ? '发送并指派' : '提交到执行队列');
 }
 
 function jobRequest(task, type, extras = {}) {
@@ -270,8 +272,8 @@ $('composer').addEventListener('submit', async event => {
     const fields = { text, taskId };
     const { assignment, preview } = await api('messages', fields);
     if (preview) {
-      openContextPreview(preview, async previewRevision => {
-        await api('messages', { ...fields, previewRevision });
+      openContextPreview(preview, async approval => {
+        await api('messages', { ...fields, ...approval });
         sent();
       }, true);
       return;
@@ -334,7 +336,7 @@ document.addEventListener('click', async event => {
       try {
         const taskVersion = { taskId: task.id, version: task.version };
         const preview = await api('cloud/preview', taskVersion);
-        openContextPreview(preview, previewRevision => api('cloud/submit', { ...taskVersion, previewRevision }));
+        openContextPreview(preview, approval => api('cloud/submit', { ...taskVersion, ...approval }));
       } finally { control.disabled = false; }
     }
     if (action === 'claim-cloud') {

@@ -404,15 +404,32 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
   const canReviewPR = item => item?.pr?.state === 'open' && !item.pr.draft && item.test?.status === 'passed';
   let cloudSync;
 
-  function contextPreview(task, id, executor, pendingText) {
-    const discussion = state.messages.filter(entry => entry.taskId === task.id && !entry.event && entry.actor.startsWith('github-')).map(entry => entry.text);
+  function contextPreview(task, id, { executor, pendingText, through } = {}) {
+    const entries = state.messages.filter(entry => entry.taskId === task.id && !entry.event && entry.actor.startsWith('github-'));
+    let end = entries.length;
+    if (through === null) end = 0;
+    else if (through !== undefined) {
+      end = entries.findIndex(entry => entry.id === through) + 1;
+      if (!end) throw new RequestError(409, '这份讨论预览已失效，请重新预览。');
+    }
+    const discussion = entries.slice(0, end).map(entry => entry.text);
     if (pendingText) discussion.push(pendingText);
-    return packTaskContext({ task, repo: cloud.repo, id, discussion, executorId: executor?.id });
+    return {
+      ...packTaskContext({ task, repo: cloud.repo, id, discussion, executorId: executor?.id }),
+      discussionThrough: entries[end - 1]?.id ?? null
+    };
+  }
+
+  function previewThrough(body) {
+    if (typeof body.previewRevision !== 'string' || !Object.hasOwn(body, 'discussionThrough')) {
+      throw new RequestError(409, '提交需要新版派工预览。请刷新 AInGroup 页面，再打开任务预览。');
+    }
+    return body.discussionThrough;
   }
 
   function requirePreview(preview, revision) {
     if (preview.overBudget) throw new RequestError(409, splitTaskMessage);
-    if (preview.revision !== revision) throw new RequestError(409, '任务上下文已更新，请重新预览后再派工。');
+    if (preview.revision !== revision) throw new RequestError(409, '验收条件、摘要或执行人已变化，请重新预览后再派工。');
   }
 
   function createHandoff(task, user, id, prompt) {
@@ -497,7 +514,8 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
         return executor ? { assignment: alreadyAssigned ? 'already-assigned' : 'unconfirmed' } : {};
       }
       const id = prior?.id ?? `${task.id}-v${task.version}`;
-      const preview = contextPreview(task, id, executor, text);
+      const through = body.previewRevision ? previewThrough(body) : undefined;
+      const preview = contextPreview(task, id, { executor, pendingText: text, through });
       if (!body.previewRevision) return { preview };
       requirePreview(preview, body.previewRevision);
 
@@ -553,7 +571,7 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
         if (user.role === 'executor') throw new RequestError(403, '由项目成员提交需求。');
         if (item) return { id: item.id };
         const id = `${task.id}-v${task.version}`;
-        const preview = contextPreview(task, id);
+        const preview = contextPreview(task, id, { through: previewThrough(body) });
         requirePreview(preview, body.previewRevision);
         createHandoff(task, user, id, preview.prompt);
         message(user.id, `已提交需求 v${task.version}，等待执行负责人领取。`, task.id, null, true);

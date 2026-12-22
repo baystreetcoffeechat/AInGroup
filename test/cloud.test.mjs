@@ -30,6 +30,7 @@ test('three teammates assign or queue work for a fourth and GitHub evidence is s
     runnerFactory: async () => ({ authReady: false })
   };
   let app = await start(config);
+  const approval = preview => ({ previewRevision: preview.revision, discussionThrough: preview.discussionThrough });
   const cookie = response => response.headers.getSetCookie()[0].split(';')[0];
   async function login(login) {
     const auth = await fetch(app.url + '/auth/github', { redirect: 'manual' });
@@ -68,7 +69,8 @@ test('three teammates assign or queue work for a fourth and GitHub evidence is s
       let approved;
       if (index) {
         approved = await api(member, 'cloud/preview', task);
-        ({ id } = await api(member, 'cloud/submit', { ...task, previewRevision: approved.revision }));
+        if (index === 2) await api(teammates[0], 'messages', { taskId, text: 'Arrived while manual preview was open' });
+        ({ id } = await api(member, 'cloud/submit', { ...task, ...approval(approved) }));
       }
       if (!index) {
         assert.deepEqual(await api(member, 'messages', { text: '@baystreetcoffeechat' }), {});
@@ -79,7 +81,8 @@ test('three teammates assign or queue work for a fourth and GitHub evidence is s
       if (index < 2) {
         const { preview } = await api(member, 'messages', mention);
         approved = preview;
-        const results = await Promise.all(teammates.slice(0, 2).map(session => api(session, 'messages', { ...mention, previewRevision: preview.revision }, [200, 409])));
+        await api(teammates[2], 'messages', { taskId, text: 'Arrived while mention preview was open' });
+        const results = await Promise.all(teammates.slice(0, 2).map(session => api(session, 'messages', { ...mention, ...approval(preview) }, [200, 409])));
         assert.equal(results.filter(result => result.assignment === 'assigned').length, 1);
         assert.equal(results.filter(result => result.error).length, 1);
         const saved = await api(member, 'workspace');
@@ -96,6 +99,7 @@ test('three teammates assign or queue work for a fourth and GitHub evidence is s
       await api(member, 'cloud/claim', task, 403);
       const { prompt } = await api(executor, 'cloud/claim', task);
       assert.equal(prompt, approved.prompt);
+      assert.doesNotMatch(prompt, /Arrived while .* preview was open/);
       assert.match(prompt, /Confirmed requirement/);
       assert.match(prompt, /Context from teammate/);
       assert.match(prompt, /Pinned app decision/);
@@ -141,7 +145,8 @@ test('three teammates assign or queue work for a fourth and GitHub evidence is s
     assert.equal(blocked.overBudget, true);
     assert.ok(blocked.coreTokens > blocked.budget);
     assert.equal((await api(owner, 'messages', mention)).preview.overBudget, true);
-    assert.match((await api(owner, 'cloud/submit', { ...version, previewRevision: 'invalid' }, 409)).error, /拆成更小的任务/);
+    assert.match((await api(owner, 'cloud/submit', version, 409)).error, /刷新 AInGroup 页面/);
+    assert.match((await api(owner, 'cloud/submit', { ...version, ...approval(blocked), previewRevision: 'invalid' }, 409)).error, /拆成更小的任务/);
     const before = await api(owner, 'workspace');
     assert.equal(before.tasks.find(task => task.id === taskId).handoffs, undefined);
     assert.ok(!before.messages.some(entry => entry.text === mention.text));
@@ -157,11 +162,20 @@ test('three teammates assign or queue work for a fourth and GitHub evidence is s
     assert.match(preview.prompt, /Newer full message/);
     assert.ok(!preview.prompt.includes('Excluded old message'));
     await api(teammates[1], 'cloud/summary', { ...version, revision: 1, text: 'Updated offline constraint' });
-    await api(owner, 'messages', { ...mention, previewRevision: preview.revision }, 409);
-    await api(owner, 'cloud/submit', { ...version, previewRevision: preview.revision }, 409);
+    await api(owner, 'messages', { ...mention, ...approval(preview) }, 409);
+    await api(owner, 'cloud/submit', { ...version, ...approval(preview) }, 409);
     const fresh = (await api(owner, 'messages', mention)).preview;
-    await api(owner, 'messages', { ...mention, previewRevision: fresh.revision });
+    await api(owner, 'messages', { ...mention, ...approval(fresh) });
     assert.equal((await api(executor, 'cloud/claim', version)).prompt, fresh.prompt);
+
+    const emptyTask = (await api(owner, 'tasks', { title: 'Task with no discussion', draft: 'Initial' })).id;
+    await api(owner, 'confirm', { taskId: emptyTask, version: 0, requirement: 'Only the acceptance criterion' });
+    const emptyVersion = { taskId: emptyTask, version: 1 };
+    const emptyPreview = await api(owner, 'cloud/preview', emptyVersion);
+    assert.equal(emptyPreview.discussionThrough, null);
+    await api(teammates[1], 'messages', { taskId: emptyTask, text: 'First discussion message' });
+    await api(owner, 'cloud/submit', { ...emptyVersion, ...approval(emptyPreview) });
+    assert.equal((await api(executor, 'cloud/claim', emptyVersion)).prompt, emptyPreview.prompt);
   } finally {
     await app.close();
     rmSync(data, { recursive: true, force: true });
