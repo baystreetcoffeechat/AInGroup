@@ -6,10 +6,12 @@
 
 1. 管理员用 GitHub 登录，在「成员」里添加另外两位「项目成员」和一位「执行负责人」。执行负责人用有 App 仓库访问权限的 GitHub 账号连接自己的 Codex Cloud 环境。
 2. 在任务详情编辑摘要，将关键决定、约束和待解决的问题留下。确认新需求版本时会带入当前摘要。确认需求后，点「预览并提交」并确认指派，也可在任务讨论里 @ 执行负责人后点「发送并指派」。两种入口都会自动指派，执行负责人可直接打开任务说明。
-3. 派工说明包含完整的验收条件和摘要，再使用剩余预算加入能容纳的近期讨论。AInGroup 在服务内估算 token，预算为 8,192，用于控制派工说明的长度。验收条件和摘要装不下时，请拆任务。群聊会保留完整记录。执行负责人打开「查看 Codex 任务说明」，复制已确认的预览内容，在 [Codex Cloud](https://chatgpt.com/codex) 选择 App 仓库并开始执行。创建 PR 时，在正文保留完整的 `AInGroup-Task: …` 独立一行。
+3. 派工说明保留完整验收条件和摘要，再用剩余预算加入近期讨论。AInGroup 在服务内估算 token，预算为 8,192。验收条件和摘要装不下时，请拆任务。确认派工后，私有 Actions 工作流使用账号持有人的 Plus 启动 [Codex Cloud](https://chatgpt.com/codex)。创建 PR 时，在正文保留完整的 `AInGroup-Task: …` 独立一行。
 4. PR 和后端测试自动同步。Render Free 休眠时，服务会在唤醒后补同步。成员可查看 PR、测试日志，并在当前提交测试通过后点击「发起审查」，在群里生成一条审查通知。
 
 Render Blueprint 设置 `AINGROUP_EXECUTOR=codex-cloud` 和目标仓库 `AINGROUP_TARGET_REPO`。在 Render 的 **Environment** 添加 `AINGROUP_PR_READ_TOKEN`。使用仅限 App 仓库的 GitHub fine-grained token，权限为 **Pull requests → Read** 和 **Actions → Read**。App 默认分支安装 `.github/workflows/aingroup-pr-tests.yml`，由 PR 事件触发，针对 PR 的当前提交运行 `backend_js` 测试。Render 上的 `/healthz` 显示 `executor: codex-cloud` 和 `syncReady: true` 时，代表应用已载入同步凭证。
+
+自动派工使用 `AINGROUP_CLOUD_AUTOMATION=true`。把 `worker/aingroup-cloud.yml` 和 `worker/cloud-bridge.mjs` 分别放入私有执行仓库的 `.github/workflows/` 和 `.aingroup-worker/worker/`，并设置 Actions 变量 `AINGROUP_CODEX_CLOUD_ENV` 为已发布的私有环境 ID。工作流使用 `AINGROUP_CLOUD_AUTH_KEY` 解密 `AINGROUP_CLOUD_AUTH_SEED`，并只向 AInGroup 回传加密后的刷新缓存。初始化使用专用 Codex 登录会话。Render 的 `/healthz` 中 `cloudAutomatic: true` 表示自动派工已启用。
 
 ## 本机试用
 

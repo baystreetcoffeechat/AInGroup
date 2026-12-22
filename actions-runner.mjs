@@ -41,10 +41,10 @@ export function makeActionsRunner({ repo, token, secret, target, base, fetcher =
     base,
     authorize(header) { return typeof header === 'string' && timingSafeEqual(workerDigest, digest(header)); },
     url(id) { return `https://github.com/${repo}/actions/runs/${id}`; },
-    async dispatch(jobId) {
+    async dispatch(jobId, workflow = 'aingroup-worker.yml') {
       const repository = await request('').catch(error => { throw new Error(error.message); });
       if (repository.visibility !== 'private') throw new Error('GitHub Actions 执行仓库必须为私有仓库。');
-      const result = await request('/actions/workflows/aingroup-worker.yml/dispatches', 'POST', { ref: repository.default_branch, inputs: { job_id: jobId } });
+      const result = await request(`/actions/workflows/${encodeURIComponent(workflow)}/dispatches`, 'POST', { ref: repository.default_branch, inputs: { job_id: jobId } });
       const id = String(result?.workflow_run_id || '');
       return runPattern.test(id) ? id : null;
     },

@@ -188,6 +188,42 @@ test('three teammates assign or queue work for a fourth and GitHub evidence is s
     await api(teammates[1], 'messages', { taskId: emptyTask, text: 'First discussion message' });
     await api(owner, 'cloud/submit', { ...emptyVersion, ...approval(emptyPreview) });
     assert.equal((await api(executor, 'cloud/claim', emptyVersion)).prompt, emptyPreview.prompt);
+
+    await app.close();
+    const requested = [];
+    const secret = 'cloud-worker-test-secret'.repeat(2);
+    app = await start({
+      ...config,
+      cloudConfig: { ...config.cloudConfig, automatic: true },
+      actionsConfig: { repo: 'org/private-worker', token: 'test', secret, fetcher: async (url, options) => {
+        if (url.endsWith('/private-worker')) return Response.json({ visibility: 'private', default_branch: 'main' });
+        if (url.endsWith('/aingroup-cloud.yml/dispatches')) {
+          requested.push(JSON.parse(options.body).inputs.job_id);
+          return Response.json({ workflow_run_id: 404 });
+        }
+        return Response.json({ status: 'in_progress' });
+      } }
+    });
+    const automatedId = (await api(owner, 'tasks', { title: 'Automatic cloud task', draft: 'Implement' })).id;
+    await api(owner, 'confirm', { taskId: automatedId, version: 0, requirement: 'Add documentation' });
+    const automated = { taskId: automatedId, version: 1 };
+    const automatedPreview = await api(owner, 'cloud/preview', automated);
+    const { id: jobId } = await api(owner, 'cloud/submit', { ...automated, ...approval(automatedPreview) });
+    for (let n = 0; !requested.length && n < 30; n++) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.deepEqual(requested, [jobId]);
+    const callback = (step, body, token = secret) => fetch(app.url + '/api/worker/cloud-' + step, {
+      method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ jobId, runId: '404', ...body })
+    });
+    assert.equal((await callback('lease', {}, 'bad')).status, 401);
+    const leased = await (await callback('lease', {})).json();
+    assert.equal(leased.prompt, automatedPreview.prompt);
+    assert.equal((await callback('lease', {})).status, 409);
+    const authEnvelope = 'test_encrypted_auth'.repeat(6);
+    assert.equal((await callback('result', { status: 'completed', auth: authEnvelope })).status, 200);
+    const final = await api(owner, 'workspace');
+    assert.equal(final.tasks.find(task => task.id === automatedId).handoffs[0].automation.status, 'completed');
+    assert.doesNotMatch(JSON.stringify(final), new RegExp(authEnvelope));
   } finally {
     await app.close();
     rmSync(data, { recursive: true, force: true });

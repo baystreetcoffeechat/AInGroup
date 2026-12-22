@@ -1,0 +1,40 @@
+name: AInGroup Codex Cloud
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: AInGroup handoff ID
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    if: ${{ github.event.repository.private && github.run_attempt == 1 }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          sparse-checkout: .aingroup-worker
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install the official CLI
+        run: npm install --prefix "$RUNNER_TEMP/codex-cli" --no-audit --no-fund --no-package-lock @openai/codex@0.179.0
+      - name: Start the private Codex Cloud task
+        run: |
+          export CODEX_BIN="$RUNNER_TEMP/codex-cli/node_modules/.bin/codex"
+          node .aingroup-worker/worker/cloud-bridge.mjs
+        env:
+          JOB_ID: ${{ inputs.job_id }}
+          AINGROUP_WEB_URL: ${{ vars.AINGROUP_WEB_URL || 'https://aingroup.onrender.com' }}
+          AINGROUP_WORKER_SECRET: ${{ secrets.AINGROUP_WORKER_SECRET }}
+          AINGROUP_CLOUD_AUTH_KEY: ${{ secrets.AINGROUP_CLOUD_AUTH_KEY }}
+          AINGROUP_CLOUD_AUTH_SEED: ${{ secrets.AINGROUP_CLOUD_AUTH_SEED }}
+          AINGROUP_CODEX_CLOUD_ENV: ${{ vars.AINGROUP_CODEX_CLOUD_ENV }}

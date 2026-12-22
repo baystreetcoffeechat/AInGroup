@@ -54,6 +54,9 @@ function taskStatus(task) {
     if (item?.pr?.state === 'closed') return ['PR 已关闭', ''];
     if (item?.pr && task.reviews.some(review => review.handoff === item.id && review.sha === item.pr.sha)) return ['待审查', 'good'];
     if (item?.test) return [cloudTest[item.test.status], item.test.status === 'passed' ? 'good' : item.test.status === 'failed' ? 'bad' : 'busy'];
+    if (item?.automation?.status === 'failed') return ['Codex Cloud 执行失败', 'bad'];
+    if (['queued', 'dispatching'].includes(item?.automation?.status)) return ['等待云端执行', 'busy'];
+    if (item?.automation?.status === 'running') return ['Codex Cloud 执行中', 'busy'];
     if (item?.claimedBy && state.members.some(member => member.id === item.claimedBy && member.active)) return ['等待 Codex PR', 'busy'];
     if (item) return ['等待执行负责人', 'busy'];
     return task.version ? ['待提交', ''] : ['待确认', ''];
@@ -77,9 +80,12 @@ function cloudDetails(task) {
     ${!state.syncReady ? '<p class="small">GitHub 同步尚待配置。</p>' : ''}
     ${item?.submittedBy ? `<p class="small">${esc(displayName(item.submittedBy))} 提交了需求 v${item.version}</p>` : ''}
     ${item?.claimedBy ? `<p class="small">${item.assignedBy ? `已指派给 ${esc(displayName(item.claimedBy))}` : `${esc(displayName(item.claimedBy))} 已领取`}</p>` : ''}
+    ${item?.automation?.error ? `<p>${esc(item.automation.error)}</p>` : ''}
+    ${item?.automation?.runUrl ? `<p>${githubLink(item.automation.runUrl, '私有执行记录')}</p>` : ''}
     <div class="detail-actions">
       ${!item && !isExecutor() ? button('submit-cloud', '预览并提交', { primary: true, disabled: !task.version }) : ''}
-      ${item && !pr && isExecutor() ? button('claim-cloud', item.claimedBy === me ? '查看 Codex 任务说明' : '领取任务', { primary: true }) : ''}
+      ${state.cloudAutomatic && item?.claimedBy === me && !pr && !item.automation && isExecutor() ? button('start-cloud', '启动 Codex Cloud', { primary: true }) : ''}
+      ${item && !pr && isExecutor() ? button('claim-cloud', '查看 Codex 任务说明', { primary: !item.automation }) : ''}
       ${item?.claimedAt && state.syncReady ? button('sync-cloud', '刷新 GitHub 状态') : ''}
     </div>
     ${pr ? `<p>${githubLink(pr.url, `打开 PR #${pr.number}`)} · <code>${esc(pr.sha.slice(0, 8))}</code></p>` : ''}
@@ -354,6 +360,11 @@ document.addEventListener('click', async event => {
       prompt.select();
       await navigator.clipboard.writeText(prompt.value);
       notify('已复制任务说明。');
+    }
+    if (action === 'start-cloud') {
+      control.disabled = true;
+      try { await api('cloud/start', { taskId: task.id, version: task.version }); }
+      finally { control.disabled = false; }
     }
     if (action === 'sync-cloud') {
       control.disabled = true;

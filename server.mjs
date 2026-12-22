@@ -81,7 +81,10 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
   const github = githubConfig && createGitHubAuth(githubConfig);
   const cloud = cloudConfig && makeCloudSync(cloudConfig);
   if (cloud && !github) throw new Error('Codex Cloud 模式需要 GitHub 登录。');
-  const actions = !cloud && actionsConfig && makeActionsRunner(actionsConfig);
+  const privateRunner = (!cloud || cloudConfig.automatic) && actionsConfig && makeActionsRunner(actionsConfig);
+  const actions = !cloud && privateRunner;
+  const cloudRunner = cloud && privateRunner;
+  if (cloudConfig?.automatic && !cloudRunner) throw new Error('Codex Cloud 自动派工需要配置私有执行仓库。');
   if (databaseUrl && !loopback && !github && !process.env.AINGROUP_MEMBERS) throw new Error('请为云端部署配置 GitHub 登录。');
   const protectedCookies = Boolean(github && publicOrigin);
   const sessionCookie = protectedCookies ? '__Host-aingroup' : 'aingroup';
@@ -128,10 +131,11 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
   }
 
   function assignHandoff(task, item, executor, actor) {
+    if (cloudRunner) item.automation = { status: 'queued' };
     item.claimedBy = executor.id;
     item.claimedAt ??= now();
     item.assignedBy = actor;
-    message('system', `需求 v${task.version} 已指派给 @${executor.login}，等待在 Codex Cloud 执行。`, task.id);
+    message('system', `需求 v${task.version} 已指派给 @${executor.login}，${cloudRunner ? '正在等待云端执行器。' : '等待在 Codex Cloud 执行。'}`, task.id);
     message('system', `「${task.title}」已指派给 @${executor.login}。`, null, task.id);
   }
 
@@ -151,6 +155,7 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
       codexReady: Boolean(actions || runner.authReady),
       executor,
       syncReady: cloud?.ready,
+      cloudAutomatic: cloud ? Boolean(cloudRunner) : undefined,
       members: members.map(({ id, name, login, active, role }) => ({ id, name, login, active, role })),
       managedBy: github?.owner,
       messages: state.messages,
@@ -493,6 +498,87 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
     return cloudSync;
   }
 
+  const automatedHandoffs = () => state.tasks.flatMap(task => (task.handoffs || []).filter(item => item.automation).map(item => ({ task, item })));
+  let checkingCloudRuns = false;
+
+  function finishCloudRun(task, item, status, detail) {
+    item.automation.status = status;
+    item.automation.finished = now();
+    if (detail) item.automation.error = detail;
+    message('system', status === 'completed' ? 'Codex Cloud 已完成，正在同步 GitHub PR。' : detail, task.id);
+  }
+
+  const cloudFailure = {
+    not_configured: '私有执行器尚未配置 Codex 登录。',
+    usage_limit: 'Codex Plus 当前达到用量上限。请等待额度恢复。',
+    needs_input: 'Codex Cloud 正在等待账户持有人补充信息或批准。',
+    execution_failed: 'Codex Cloud 执行失败，请查看执行记录。'
+  };
+
+  async function pumpCloud() {
+    if (!cloudRunner || checkingCloudRuns || closing || storeError) return;
+    checkingCloudRuns = true;
+    try {
+      const jobs = automatedHandoffs();
+      const current = jobs.find(({ item }) => ['dispatching', 'running'].includes(item.automation.status));
+      if (current) {
+        const { task, item } = current;
+        const execution = item.automation;
+        const expired = Date.now() - Date.parse(execution.started) > 35 * 60_000;
+        const run = execution.runId && await cloudRunner.status(execution.runId).catch(() => null);
+        if (!['dispatching', 'running'].includes(execution.status) || (!expired && run?.status !== 'completed')) return;
+        finishCloudRun(task, item, 'failed', '私有执行器未回传结果，请查看运行记录。');
+        await save();
+      }
+      const next = jobs.find(({ task, item }) => currentHandoff(task) === item && item.automation.status === 'queued');
+      if (!next) return;
+      const { task, item } = next;
+      const execution = item.automation;
+      Object.assign(execution, { status: 'dispatching', started: now() });
+      await save();
+      try {
+        const runId = await cloudRunner.dispatch(item.id, 'aingroup-cloud.yml');
+        if (runId && !execution.runId && execution.status === 'dispatching') {
+          execution.runId = runId;
+          execution.runUrl = cloudRunner.url(runId);
+          await save();
+        }
+      } catch (error) {
+        if (!error.uncertain && execution.status === 'dispatching') {
+          finishCloudRun(task, item, 'failed', error.message);
+          await save();
+        }
+      }
+    } finally {
+      checkingCloudRuns = false;
+    }
+  }
+
+  async function cloudWorkerAction(path, body) {
+    const match = automatedHandoffs().find(({ item }) => item.id === body.jobId);
+    if (!match || !runPattern.test(body.runId || '')) throw new RequestError(404, '找不到此次 Codex Cloud 执行。');
+    const { task, item } = match;
+    const execution = item.automation;
+    if (path.endsWith('/cloud-lease')) {
+      if (execution.status !== 'dispatching' || (execution.runId && execution.runId !== body.runId)) throw new RequestError(409, '该执行已处理。');
+      Object.assign(execution, { status: 'running', runId: body.runId, runUrl: cloudRunner.url(body.runId) });
+      message('system', '私有执行器已接单，正在启动 Codex Cloud。', task.id);
+      await save();
+      return { prompt: item.prompt, repo: cloud.repo, auth: state.cloudAuth };
+    }
+    if (execution.runId !== body.runId || execution.status !== 'running') throw new RequestError(409, '执行编号或状态不匹配。');
+    if (body.status !== 'completed' && !Object.hasOwn(cloudFailure, body.reason)) throw new RequestError(400, '执行结果无效。');
+    if (body.auth !== undefined) {
+      if (typeof body.auth !== 'string' || body.auth.length > 64_000 || !/^[\w-]{48,}$/.test(body.auth)) throw new RequestError(400, '登录缓存格式无效。');
+      state.cloudAuth = body.auth;
+    }
+    if (typeof body.threadId === 'string' && /^[0-9a-f-]{36}$/i.test(body.threadId)) execution.threadId = body.threadId;
+    finishCloudRun(task, item, body.status === 'completed' ? 'completed' : 'failed', body.status === 'completed' ? undefined : cloudFailure[body.reason]);
+    await save();
+    syncCloud()?.catch(error => console.error('Codex Cloud GitHub sync failed.', error.message));
+    return { ok: true };
+  }
+
   async function action(path, body, user) {
     if (path === '/api/members/invite' || path === '/api/members/remove') {
       if (!github || user.id !== github.owner) throw new RequestError(403, '此操作仅限工作区管理员。');
@@ -607,6 +693,13 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
         return { id };
       }
       if (!item) throw new RequestError(409, '请先把此版本提交到执行队列。');
+      if (path === '/api/cloud/start') {
+        if (!cloudRunner || item.pr || item.automation) throw new RequestError(409, '此版本已交给 Codex Cloud 或已有 PR。');
+        if (user.role !== 'executor' || item.claimedBy !== user.id) throw new RequestError(403, '请由此任务的执行负责人启动已提交的旧任务。');
+        item.automation = { status: 'queued' };
+        message('system', '任务已提交给云端执行器。', task.id);
+        return {};
+      }
       if (path === '/api/cloud/claim') {
         if (user.role !== 'executor') throw new RequestError(403, '只有执行负责人可以领取。');
         if (item.claimedBy === user.id) return { prompt: item.prompt };
@@ -700,7 +793,7 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
       const path = requestUrl.pathname;
       const origin = publicOrigin || `http://${req.headers.host}`;
       const cookies = `Path=/; HttpOnly${origin.startsWith('https:') ? '; Secure' : ''}`;
-      if (req.method === 'GET' && path === '/healthz') return json(res, storeError ? 503 : 200, { ok: !storeError, executor, syncReady: cloud?.ready });
+      if (req.method === 'GET' && path === '/healthz') return json(res, storeError ? 503 : 200, { ok: !storeError, executor, syncReady: cloud?.ready, cloudAutomatic: cloud ? Boolean(cloudRunner) : undefined });
       if (req.method === 'GET' && files.has(path)) {
         const [file, type] = files.get(path);
         res.writeHead(200, { ...headers, 'content-type': `${type}; charset=utf-8` });
@@ -711,6 +804,10 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
       if (req.method === 'POST' && ['/api/worker/lease', '/api/worker/result'].includes(path)) {
         if (!actions?.authorize(req.headers.authorization)) throw new RequestError(401, '执行器凭证无效。');
         return json(res, 200, await workerAction(path, await readBody(req, 2_000_000)));
+      }
+      if (req.method === 'POST' && ['/api/worker/cloud-lease', '/api/worker/cloud-result'].includes(path)) {
+        if (!cloudRunner?.authorize(req.headers.authorization)) throw new RequestError(401, '执行器凭证无效。');
+        return json(res, 200, await cloudWorkerAction(path, await readBody(req, 72_000)));
       }
       const sessionId = session(req);
       if (req.method === 'GET' && path === '/api/auth-mode') return json(res, 200, { mode: github ? 'github' : 'code' });
@@ -768,6 +865,7 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
         const result = await action(path, await readBody(req), user);
         if (path !== '/api/cloud/preview' && !(path === '/api/messages' && result.preview)) await save();
         pump();
+        checkCloudRuns();
         return json(res, 200, result);
       }
       throw new RequestError(404, '找不到页面。');
@@ -788,16 +886,25 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
   const cloudPoll = cloud?.ready && setInterval(() => {
     syncCloud()?.catch(error => console.error('Codex Cloud GitHub sync failed.', error.message));
   }, 45_000).unref();
+  function checkCloudRuns() {
+    if (!cloudRunner || checkingCloudRuns || closing) return;
+    const check = pumpCloud().catch(error => console.error('Codex Cloud dispatch failed.', error.message));
+    inflight.add(check);
+    check.finally(() => inflight.delete(check));
+  }
+  const cloudQueue = cloudRunner && setInterval(checkCloudRuns, 15_000).unref();
   try {
     await new Promise((ready, reject) => { server.once('error', reject); server.listen(port, host, ready); });
   } catch (error) {
     clearInterval(heartbeat);
     clearInterval(reconciler);
     clearInterval(cloudPoll);
+    clearInterval(cloudQueue);
     await store.close();
     throw error;
   }
   pump();
+  checkCloudRuns();
   syncCloud()?.catch(error => console.error('Codex Cloud GitHub sync failed.', error.message));
   return {
     url: `http://${host}:${server.address().port}`,
@@ -806,6 +913,7 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
       clearInterval(heartbeat);
       clearInterval(reconciler);
       clearInterval(cloudPoll);
+      clearInterval(cloudQueue);
       for (const [stream] of subscribers) endStream(stream);
       for (const controller of controllers.values()) controller.abort();
       await Promise.all([new Promise((ready, reject) => server.close(err => err ? reject(err) : ready())), ...inflight, cloudSync?.catch(() => {})]);

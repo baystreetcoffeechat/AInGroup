@@ -4,7 +4,11 @@ export const markerFor = id => `AInGroup-Task: ${id}`;
 
 export function cloudFromEnv() {
   if (process.env.AINGROUP_EXECUTOR !== 'codex-cloud') return null;
-  return { repo: process.env.AINGROUP_TARGET_REPO, token: process.env.AINGROUP_PR_READ_TOKEN };
+  return {
+    repo: process.env.AINGROUP_TARGET_REPO,
+    token: process.env.AINGROUP_PR_READ_TOKEN,
+    automatic: process.env.AINGROUP_CLOUD_AUTOMATION === 'true'
+  };
 }
 
 export function makeCloudSync({ repo, token, fetcher = fetch }) {
