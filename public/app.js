@@ -78,7 +78,7 @@ function cloudDetails(task) {
     ${item?.submittedBy ? `<p class="small">${esc(displayName(item.submittedBy))} 提交了需求 v${item.version}</p>` : ''}
     ${item?.claimedBy ? `<p class="small">${item.assignedBy ? `已指派给 ${esc(displayName(item.claimedBy))}` : `${esc(displayName(item.claimedBy))} 已领取`}</p>` : ''}
     <div class="detail-actions">
-      ${!item && !isExecutor() ? button('submit-cloud', '提交到执行队列', { primary: true, disabled: !task.version }) : ''}
+      ${!item && !isExecutor() ? button('submit-cloud', '预览并提交', { primary: true, disabled: !task.version }) : ''}
       ${item && !pr && isExecutor() ? button('claim-cloud', item.claimedBy === me ? '查看 Codex 任务说明' : '领取任务', { primary: true }) : ''}
       ${item?.claimedAt && state.syncReady ? button('sync-cloud', '刷新 GitHub 状态') : ''}
     </div>
@@ -123,7 +123,9 @@ function details(task) {
     <p class="requirement">${esc(task.requirement || task.draft)}</p>
     ${task.confirmedBy ? `<p class="small">${esc(displayName(task.confirmedBy))} 已确认</p>` : ''}
     ${!cloudMode() || !isExecutor() ? button('confirm', task.version ? '更新需求' : '确认需求', { primary: !task.version }) : ''}</section>
-    ${cloudMode() ? cloudDetails(task) : `<section><h3>实现与验证</h3>${state.executor === 'github-actions' ? '<p class="small">在 GitHub Actions 上执行。</p>' : state.codexReady ? '' : '<p class="small">执行机尚未配置 Codex。</p>'}
+    ${cloudMode() ? `<section><h3>任务摘要</h3>
+      <p class="requirement${task.summary?.text ? '' : ' empty'}">${esc(task.summary?.text || '记录重要决定、约束和待解决的问题。')}</p>
+      ${!isExecutor() ? button('edit-summary', '编辑摘要') : ''}</section>${cloudDetails(task)}` : `<section><h3>实现与验证</h3>${state.executor === 'github-actions' ? '<p class="small">在 GitHub Actions 上执行。</p>' : state.codexReady ? '' : '<p class="small">执行机尚未配置 Codex。</p>'}
     <div class="detail-actions">${button('code', '派 Codex 实现', { primary: true, disabled: !task.version || locked || !state.codexReady })}
     ${button('test', '运行测试', { disabled: task.implementedVersion !== task.version || !task.version || locked })}
     ${task.snapshot ? button('diff', '查看差异', { id: task.snapshot }) : ''}</div></section>
@@ -229,6 +231,16 @@ function openDialog(title, content, submit, confirmLabel = '确认') {
   $('dialog').showModal();
 }
 
+function openContextPreview(preview, submit, mention = false) {
+  const budget = preview.budget.toLocaleString('zh-CN');
+  if (preview.overBudget) {
+    openDialog('任务上下文超出预算', `<p>验收条件和摘要约占 ${preview.coreTokens.toLocaleString('zh-CN')} token，超过 ${budget} 的派工预算。请把需求拆成更小的任务后再派工。</p>${mention ? '<p class="small">消息还在输入框里。</p>' : ''}`);
+    return;
+  }
+  openDialog('派工预览', `<p>预计 ${preview.tokenCount.toLocaleString('zh-CN')} / ${budget} token · 包含 ${preview.included} 条近期消息${preview.omitted ? `，另有 ${preview.omitted} 条未纳入` : ''}</p>
+    <pre aria-label="Codex 任务说明">${esc(preview.prompt)}</pre>`, () => submit(preview.revision), mention ? '发送并指派' : '提交到执行队列');
+}
+
 function jobRequest(task, type, extras = {}) {
   return api('jobs', { taskId: task.id, type, requestId: crypto.randomUUID(), ...extras });
 }
@@ -249,10 +261,22 @@ $('composer').addEventListener('submit', async event => {
   event.preventDefault();
   const submit = event.target.querySelector('[type=submit]');
   const text = $('message').value;
+  const taskId = activeTask()?.id;
+  const sent = () => {
+    if ((activeTask()?.id) === taskId && $('message').value === text) $('message').value = '';
+  };
   submit.disabled = true;
   try {
-    const { assignment } = await api('messages', { text, taskId: activeTask()?.id });
-    if ($('message').value === text) $('message').value = '';
+    const fields = { text, taskId };
+    const { assignment, preview } = await api('messages', fields);
+    if (preview) {
+      openContextPreview(preview, async previewRevision => {
+        await api('messages', { ...fields, previewRevision });
+        sent();
+      }, true);
+      return;
+    }
+    sent();
     $('message').focus();
     if (assignment === 'unconfirmed') notify('消息已发送。确认需求后，再 @ 执行负责人指派。');
   } catch (error) { notify(error.message); }
@@ -304,7 +328,15 @@ document.addEventListener('click', async event => {
       select(result.id);
     }, '创建任务');
     if (action === 'confirm') openDialog(task.version ? '更新需求' : '确认需求', `<label for="requirement">验收条件</label><textarea id="requirement" name="requirement" required rows="5" maxlength="4000">${esc(task.requirement || task.draft)}</textarea>`, fields => api('confirm', { ...fields, taskId: task.id, version: task.version }), '确认需求');
-    if (action === 'submit-cloud') openDialog('提交到执行队列', `<p class="requirement">${esc(task.requirement)}</p><p class="small">执行负责人将收到需求 v${task.version} 和最近的任务讨论。</p>`, () => api('cloud/submit', { taskId: task.id, version: task.version }), '提交任务');
+    if (action === 'edit-summary') openDialog('编辑任务摘要', `<label for="task-summary">目标、已确认的决定、约束和待解决的问题</label><textarea id="task-summary" name="text" rows="9" maxlength="8000">${esc(task.summary?.text || '')}</textarea>`, fields => api('cloud/summary', { ...fields, taskId: task.id, version: task.version, revision: task.summary?.revision ?? 0 }), '保存摘要');
+    if (action === 'submit-cloud') {
+      control.disabled = true;
+      try {
+        const taskVersion = { taskId: task.id, version: task.version };
+        const preview = await api('cloud/preview', taskVersion);
+        openContextPreview(preview, previewRevision => api('cloud/submit', { ...taskVersion, previewRevision }));
+      } finally { control.disabled = false; }
+    }
     if (action === 'claim-cloud') {
       control.disabled = true;
       try {

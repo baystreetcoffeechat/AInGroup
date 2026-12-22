@@ -12,6 +12,7 @@
     "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
+    "js-tiktoken": "1.0.21",
     "pg": "^8.23.1"
   }
 }

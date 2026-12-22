@@ -7,7 +7,8 @@ import { makeRunner } from './runner.mjs';
 import { openStorage } from './storage.mjs';
 import { cookieValue, createGitHubAuth, githubFromEnv, loginPattern } from './github-auth.mjs';
 import { actionsFromEnv, digestPatch, makeActionsRunner, patchLimit, runPattern } from './actions-runner.mjs';
-import { cloudFromEnv, makeCloudSync, markerFor } from './cloud-sync.mjs';
+import { cloudFromEnv, makeCloudSync } from './cloud-sync.mjs';
+import { packTaskContext, splitTaskMessage, summaryFor, summaryLimit } from './task-context.mjs';
 
 const root = fileURLToPath(new URL('.', import.meta.url));
 const defaultData = resolve(process.env.AINGROUP_DATA || join(root, '.aingroup'));
@@ -114,8 +115,8 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
   let writes = Promise.resolve();
   let committedView;
 
-  function message(actor, text, taskId = null, link = null) {
-    state.messages.push({ id: randomUUID(), actor, text, taskId, link, at: now() });
+  function message(actor, text, taskId = null, link = null, event = false) {
+    state.messages.push({ id: randomUUID(), actor, text, taskId, link, at: now(), event: event || undefined });
   }
 
   function view() {
@@ -128,8 +129,8 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
       members: members.map(({ id, name, login, active, role }) => ({ id, name, login, active, role })),
       managedBy: github?.owner,
       messages: state.messages,
-      tasks: state.tasks.map(({ thread, askThread, handoffs, ...task }) => ({
-        ...task, handoffs: handoffs?.map(({ prompt, ...handoff }) => handoff)
+      tasks: state.tasks.map(({ thread, askThread, handoffs, summaries, ...task }) => ({
+        ...task, summary: summaryFor({ ...task, summaries }), handoffs: handoffs?.map(({ prompt, ...handoff }) => handoff)
       })),
       jobs: state.jobs.map(({ requestId, requirement, question, patch, ...job }) => job)
     };
@@ -403,21 +404,19 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
   const canReviewPR = item => item?.pr?.state === 'open' && !item.pr.draft && item.test?.status === 'passed';
   let cloudSync;
 
-  function handoffPrompt(task, id) {
-    const context = state.messages.filter(entry => entry.taskId === task.id && entry.actor.startsWith('github-'))
-      .slice(-20).map(entry => entry.text).join('\n\n');
-    return [
-      `仓库：${cloud.repo}`, `任务：APP-${task.number} ${task.title} · 需求 v${task.version}`,
-      `已确认的验收条件（以此为准）：\n${task.requirement}`,
-      context && `群聊上下文：\n${context}`,
-      '请实现需求并提交一个面向默认分支的 GitHub PR。在 PR 正文中保留下面这行，并确认 PR 已创建。',
-      markerFor(id)
-    ].filter(Boolean).join('\n\n');
+  function contextPreview(task, id, executor, pendingText) {
+    const discussion = state.messages.filter(entry => entry.taskId === task.id && !entry.event && entry.actor.startsWith('github-')).map(entry => entry.text);
+    if (pendingText) discussion.push(pendingText);
+    return packTaskContext({ task, repo: cloud.repo, id, discussion, executorId: executor?.id });
   }
 
-  function createHandoff(task, user) {
-    const id = randomUUID();
-    const item = { id, version: task.version, submittedBy: user.id, submittedAt: now(), prompt: handoffPrompt(task, id) };
+  function requirePreview(preview, revision) {
+    if (preview.overBudget) throw new RequestError(409, splitTaskMessage);
+    if (preview.revision !== revision) throw new RequestError(409, '任务上下文已更新，请重新预览后再派工。');
+  }
+
+  function createHandoff(task, user, id, prompt) {
+    const item = { id, version: task.version, submittedBy: user.id, submittedAt: now(), prompt };
     (task.handoffs ??= []).push(item);
     return item;
   }
@@ -485,17 +484,26 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
     if (path === '/api/messages') {
       const task = body.taskId ? taskFor(body.taskId) : null;
       const text = required(body.text, 4_000, '消息');
-      message(user.id, text, task?.id || null);
-      if (!cloud || !task || user.role === 'executor') return {};
-      const handles = new Set(Array.from(text.matchAll(mentions), match => match[1].toLowerCase()));
-      const executor = members.find(member => member.active && member.role === 'executor' && handles.has(member.login?.toLowerCase()));
-      if (!executor) return {};
-      if (!task.version) return { assignment: 'unconfirmed' };
-      const prior = currentHandoff(task);
-      if (prior?.pr || members.some(member => member.id === prior?.claimedBy && member.active)) return { assignment: 'already-assigned' };
+      let executor;
+      if (cloud && task && user.role !== 'executor') {
+        const handles = new Set(Array.from(text.matchAll(mentions), match => match[1].toLowerCase()));
+        executor = members.find(member => member.active && member.role === 'executor' && handles.has(member.login?.toLowerCase()));
+      }
+      const prior = task && currentHandoff(task);
+      const alreadyAssigned = prior?.pr || (prior?.claimedBy && members.some(member => member.id === prior.claimedBy && member.active));
+      if (!executor || !task.version || alreadyAssigned) {
+        if (body.previewRevision) throw new RequestError(409, '此任务的指派状态已更新，请关闭预览后重试。');
+        message(user.id, text, task?.id || null);
+        return executor ? { assignment: alreadyAssigned ? 'already-assigned' : 'unconfirmed' } : {};
+      }
+      const id = prior?.id ?? `${task.id}-v${task.version}`;
+      const preview = contextPreview(task, id, executor, text);
+      if (!body.previewRevision) return { preview };
+      requirePreview(preview, body.previewRevision);
 
-      const item = prior || createHandoff(task, user);
-      if (prior) item.prompt = handoffPrompt(task, item.id);
+      message(user.id, text, task.id);
+      const item = prior || createHandoff(task, user, id, preview.prompt);
+      item.prompt = preview.prompt;
       item.claimedBy = executor.id;
       item.claimedAt ??= now();
       item.assignedBy = user.id;
@@ -516,21 +524,39 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
       const task = taskFor(body.taskId);
       if (body.version !== task.version) throw new RequestError(409, '需求已更新，请查看最新版本后确认。');
       task.requirement = required(body.requirement, 4_000, '验收条件');
+      const previousSummary = summaryFor(task);
       task.version++;
+      if (previousSummary) task.summaries[task.version] = { ...previousSummary, revision: 0 };
       task.confirmedBy = user.id;
       task.test = null;
-      message(user.id, `已确认需求 v${task.version}\n${task.requirement}`, task.id);
+      message(user.id, `已确认需求 v${task.version}\n${task.requirement}`, task.id, null, true);
       return {};
     }
     if (cloud && path.startsWith('/api/cloud/')) {
       const task = taskFor(body.taskId);
       const item = currentHandoff(task);
+      if (path === '/api/cloud/summary') {
+        if (user.role === 'executor') throw new RequestError(403, '由项目成员编辑任务摘要。');
+        const revision = summaryFor(task)?.revision ?? 0;
+        if (body.version !== task.version || body.revision !== revision) throw new RequestError(409, '需求或摘要已更新，请关闭窗口后查看最新版。');
+        if (typeof body.text !== 'string' || body.text.length > summaryLimit) throw new RequestError(400, `任务摘要最多 ${summaryLimit} 字符。`);
+        (task.summaries ??= {})[task.version] = { text: body.text.trim(), revision: revision + 1, updatedBy: user.id };
+        return {};
+      }
       if (body.version !== task.version || !task.version) throw new RequestError(409, '请查看当前版本并确认需求。');
+      if (path === '/api/cloud/preview') {
+        if (user.role === 'executor') throw new RequestError(403, '由项目成员提交需求。');
+        if (item) throw new RequestError(409, '此版本已提交执行。');
+        return contextPreview(task, `${task.id}-v${task.version}`);
+      }
       if (path === '/api/cloud/submit') {
         if (user.role === 'executor') throw new RequestError(403, '由项目成员提交需求。');
         if (item) return { id: item.id };
-        const { id } = createHandoff(task, user);
-        message(user.id, `已提交需求 v${task.version}，等待执行负责人领取。`, task.id);
+        const id = `${task.id}-v${task.version}`;
+        const preview = contextPreview(task, id);
+        requirePreview(preview, body.previewRevision);
+        createHandoff(task, user, id, preview.prompt);
+        message(user.id, `已提交需求 v${task.version}，等待执行负责人领取。`, task.id, null, true);
         message(user.id, `「${task.title}」等待执行负责人领取。`, null, task.id);
         return { id };
       }
@@ -541,7 +567,7 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
         if (item.pr || members.some(member => member.id === item.claimedBy && member.active)) throw new RequestError(409, '该任务已被领取。');
         item.claimedBy = user.id;
         item.claimedAt ??= now();
-        message(user.id, `已领取需求 v${task.version}，将在 Codex Cloud 执行。`, task.id);
+        message(user.id, `已领取需求 v${task.version}，将在 Codex Cloud 执行。`, task.id, null, true);
         return { prompt: item.prompt };
       }
       if (path === '/api/cloud/sync') {
@@ -694,7 +720,7 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
       }
       if (req.method === 'POST') {
         const result = await action(path, await readBody(req), user);
-        await save();
+        if (path !== '/api/cloud/preview' && !(path === '/api/messages' && result.preview)) await save();
         pump();
         return json(res, 200, result);
       }

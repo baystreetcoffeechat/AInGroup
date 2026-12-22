@@ -5,8 +5,8 @@
 ## Codex Cloud 与群聊
 
 1. 管理员用 GitHub 登录，在「成员」里添加另外两位「项目成员」和一位「执行负责人」。执行负责人用有 App 仓库访问权限的 GitHub 账号连接自己的 Codex Cloud 环境。
-2. 项目成员确认需求后，在该任务的讨论里发消息并 @ 执行负责人的 GitHub 用户名，例如 `@baystreetcoffeechat 请实现这项需求`。任务会直接指派给对方，说明包含当前版本的验收条件和最近的任务讨论。
-3. 执行负责人打开「查看 Codex 任务说明」，复制说明，在 [Codex Cloud](https://chatgpt.com/codex) 选择 App 仓库并开始执行。创建 PR 时，在正文保留完整的 `AInGroup-Task: …` 独立一行。通过「提交到执行队列」提交的任务也可由执行负责人手动领取。
+2. 在任务详情编辑摘要，将关键决定、约束和待解决的问题留下。确认新需求版本时会带入当前摘要。确认需求后，在任务讨论里 @ 执行负责人，例如 `@baystreetcoffeechat 请实现这项需求`，预览后点「发送并指派」。也可以点「预览并提交」，由执行负责人手动领取。
+3. 派工说明包含完整的验收条件和摘要，再使用剩余预算加入能容纳的近期讨论。AInGroup 在服务内估算 token，预算为 8,192，用于控制派工说明的长度。验收条件和摘要装不下时，请拆任务。群聊会保留完整记录。执行负责人打开「查看 Codex 任务说明」，复制已确认的预览内容，在 [Codex Cloud](https://chatgpt.com/codex) 选择 App 仓库并开始执行。创建 PR 时，在正文保留完整的 `AInGroup-Task: …` 独立一行。
 4. PR 和后端测试自动同步。Render Free 休眠时，服务会在唤醒后补同步。成员可查看 PR、测试日志，并在当前提交测试通过后点击「发起审查」，在群里生成一条审查通知。
 
 Render Blueprint 设置 `AINGROUP_EXECUTOR=codex-cloud` 和目标仓库 `AINGROUP_TARGET_REPO`。在 Render 的 **Environment** 添加 `AINGROUP_PR_READ_TOKEN`。使用仅限 App 仓库的 GitHub fine-grained token，权限为 **Pull requests → Read** 和 **Actions → Read**。App 默认分支安装 `.github/workflows/aingroup-pr-tests.yml`，由 PR 事件触发，针对 PR 的当前提交运行 `backend_js` 测试。Render 上的 `/healthz` 显示 `executor: codex-cloud` 和 `syncReady: true` 时，代表应用已载入同步凭证。

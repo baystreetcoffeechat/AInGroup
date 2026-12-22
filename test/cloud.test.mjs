@@ -44,7 +44,7 @@ test('three teammates assign or queue work for a fourth and GitHub evidence is s
       method: body ? 'POST' : 'GET',
       body: body && JSON.stringify(body)
     });
-    assert.equal(res.status, status, path);
+    assert.ok([status].flat().includes(res.status), `${path} returned HTTP ${res.status}, expected ${status}`);
     return res.json();
   }
   try {
@@ -60,11 +60,16 @@ test('three teammates assign or queue work for a fourth and GitHub evidence is s
       await api(member, 'messages', { taskId, text: 'Context from teammate' });
       const mention = { taskId, text: '请@BayStreetCoffeeChat，优先完成这个需求。' };
       if (!index) assert.equal((await api(member, 'messages', mention)).assignment, 'unconfirmed');
+      await api(member, 'cloud/summary', { taskId, version: 0, revision: 0, text: 'Pinned app decision' });
       await api(member, 'confirm', { taskId, version: 0, requirement: 'Confirmed requirement' });
       const task = { taskId, version: 1 };
       await api(member, 'cloud/claim', task, 409);
       let id;
-      if (index) ({ id } = await api(member, 'cloud/submit', task));
+      let approved;
+      if (index) {
+        approved = await api(member, 'cloud/preview', task);
+        ({ id } = await api(member, 'cloud/submit', { ...task, previewRevision: approved.revision }));
+      }
       if (!index) {
         assert.deepEqual(await api(member, 'messages', { text: '@baystreetcoffeechat' }), {});
         assert.deepEqual(await api(member, 'messages', { taskId, text: 'a@baystreetcoffeechat.test 和 @baystreetcoffeechat-other' }), {});
@@ -72,8 +77,11 @@ test('three teammates assign or queue work for a fourth and GitHub evidence is s
         await api(executor, 'cloud/claim', task, 409);
       }
       if (index < 2) {
-        const results = await Promise.all(teammates.slice(0, 2).map(session => api(session, 'messages', mention)));
-        assert.deepEqual(results.map(result => result.assignment).sort(), ['already-assigned', 'assigned']);
+        const { preview } = await api(member, 'messages', mention);
+        approved = preview;
+        const results = await Promise.all(teammates.slice(0, 2).map(session => api(session, 'messages', { ...mention, previewRevision: preview.revision }, [200, 409])));
+        assert.equal(results.filter(result => result.assignment === 'assigned').length, 1);
+        assert.equal(results.filter(result => result.error).length, 1);
         const saved = await api(member, 'workspace');
         const handoffs = saved.tasks.find(task => task.id === taskId).handoffs;
         assert.equal(handoffs.length, 1);
@@ -87,8 +95,10 @@ test('three teammates assign or queue work for a fourth and GitHub evidence is s
       assert.equal((await api(member, 'cloud/submit', task)).id, id);
       await api(member, 'cloud/claim', task, 403);
       const { prompt } = await api(executor, 'cloud/claim', task);
+      assert.equal(prompt, approved.prompt);
       assert.match(prompt, /Confirmed requirement/);
       assert.match(prompt, /Context from teammate/);
+      assert.match(prompt, /Pinned app decision/);
       if (index < 2) assert.ok(prompt.includes(mention.text));
       assert.ok(prompt.includes(`AInGroup-Task: ${id}`));
       const workspace = await api(member, 'workspace');
@@ -117,6 +127,41 @@ test('three teammates assign or queue work for a fourth and GitHub evidence is s
       assert.equal(current.handoffs[0].test.status, 'waiting');
       assert.equal(current.reviews[0].sha, sha);
     }
+
+    const { id: taskId } = await api(owner, 'tasks', { title: 'Long context', draft: 'Initial' });
+    const summary = { taskId, version: 0, revision: 0 };
+    const largeText = Array.from({ length: 3_900 }, (_, i) => String.fromCodePoint(0x20000 + i)).join('');
+    await api(executor, 'cloud/summary', { ...summary, text: 'Not authorized' }, 403);
+    await api(owner, 'cloud/summary', { ...summary, text: largeText });
+    await api(teammates[1], 'cloud/summary', { ...summary, text: 'Stale edit' }, 409);
+    await api(owner, 'confirm', { taskId, version: 0, requirement: 'Keep this acceptance criterion verbatim' });
+    const version = { taskId, version: 1 };
+    const mention = { taskId, text: '@baystreetcoffeechat，请开始' };
+    const blocked = await api(owner, 'cloud/preview', version);
+    assert.equal(blocked.overBudget, true);
+    assert.ok(blocked.coreTokens > blocked.budget);
+    assert.equal((await api(owner, 'messages', mention)).preview.overBudget, true);
+    assert.match((await api(owner, 'cloud/submit', { ...version, previewRevision: 'invalid' }, 409)).error, /拆成更小的任务/);
+    const before = await api(owner, 'workspace');
+    assert.equal(before.tasks.find(task => task.id === taskId).handoffs, undefined);
+    assert.ok(!before.messages.some(entry => entry.text === mention.text));
+
+    await api(owner, 'cloud/summary', { ...version, revision: 0, text: 'Keep the offline constraint' });
+    await api(owner, 'messages', { taskId, text: 'Excluded old message ' + largeText.slice(0, 3_800) });
+    await api(owner, 'messages', { taskId, text: 'Newer full message ' + largeText.slice(0, 3_800) });
+    const { preview } = await api(owner, 'messages', mention);
+    assert.ok(preview.tokenCount <= preview.budget);
+    assert.equal(preview.omitted, 1);
+    assert.match(preview.prompt, /Keep this acceptance criterion verbatim/);
+    assert.match(preview.prompt, /Keep the offline constraint/);
+    assert.match(preview.prompt, /Newer full message/);
+    assert.ok(!preview.prompt.includes('Excluded old message'));
+    await api(teammates[1], 'cloud/summary', { ...version, revision: 1, text: 'Updated offline constraint' });
+    await api(owner, 'messages', { ...mention, previewRevision: preview.revision }, 409);
+    await api(owner, 'cloud/submit', { ...version, previewRevision: preview.revision }, 409);
+    const fresh = (await api(owner, 'messages', mention)).preview;
+    await api(owner, 'messages', { ...mention, previewRevision: fresh.revision });
+    assert.equal((await api(executor, 'cloud/claim', version)).prompt, fresh.prompt);
   } finally {
     await app.close();
     rmSync(data, { recursive: true, force: true });
