@@ -52,9 +52,20 @@ test('three teammates assign or queue work for a fourth and GitHub evidence is s
     const owner = await login('owner');
     for (const name of ['alex', 'sam']) await api(owner, 'members/invite', { login: name });
     await api(owner, 'members/invite', { login: 'visitor' }, 409);
+    const queuedTask = (await api(owner, 'tasks', { title: 'Waiting for the first executor', draft: 'Initial' })).id;
+    await api(owner, 'confirm', { taskId: queuedTask, version: 0, requirement: 'Implement the confirmed requirement' });
+    const queuedVersion = { taskId: queuedTask, version: 1 };
+    const queuedPreview = await api(owner, 'cloud/preview', queuedVersion);
+    assert.equal(queuedPreview.executorLogin, undefined);
+    const queuedId = (await api(owner, 'cloud/submit', { ...queuedVersion, ...approval(queuedPreview) })).id;
+    assert.equal((await api(owner, 'workspace')).tasks.find(task => task.id === queuedTask).handoffs[0].claimedBy, undefined);
     await api(owner, 'members/invite', { login: 'baystreetcoffeechat', role: 'executor' });
     await api(owner, 'members/invite', { login: 'visitor', role: 'executor' }, 409);
     const executor = await login('baystreetcoffeechat');
+    const backfilled = (await api(owner, 'workspace')).tasks.find(task => task.id === queuedTask).handoffs[0];
+    assert.equal(backfilled.id, queuedId);
+    assert.equal(backfilled.claimedBy, 'github-14');
+    assert.equal((await api(executor, 'cloud/claim', queuedVersion)).prompt, queuedPreview.prompt);
     const teammates = [owner, await login('alex'), await login('sam')];
     for (const [index, member] of teammates.entries()) {
       const { id: taskId } = await api(member, 'tasks', { title: `App ${index}`, draft: 'Initial' });
@@ -67,9 +78,10 @@ test('three teammates assign or queue work for a fourth and GitHub evidence is s
       await api(member, 'cloud/claim', task, 409);
       let id;
       let approved;
-      if (index) {
+      if (index === 2) {
         approved = await api(member, 'cloud/preview', task);
-        if (index === 2) await api(teammates[0], 'messages', { taskId, text: 'Arrived while manual preview was open' });
+        assert.equal(approved.executorLogin, 'baystreetcoffeechat');
+        await api(teammates[0], 'messages', { taskId, text: 'Arrived while manual preview was open' });
         ({ id } = await api(member, 'cloud/submit', { ...task, ...approval(approved) }));
       }
       if (!index) {
@@ -85,16 +97,16 @@ test('three teammates assign or queue work for a fourth and GitHub evidence is s
         const results = await Promise.all(teammates.slice(0, 2).map(session => api(session, 'messages', { ...mention, ...approval(preview) }, [200, 409])));
         assert.equal(results.filter(result => result.assignment === 'assigned').length, 1);
         assert.equal(results.filter(result => result.error).length, 1);
-        const saved = await api(member, 'workspace');
-        const handoffs = saved.tasks.find(task => task.id === taskId).handoffs;
-        assert.equal(handoffs.length, 1);
-        assert.equal(handoffs[0].claimedBy, 'github-14');
-        assert.ok(handoffs[0].claimedAt);
-        assert.ok(handoffs[0].assignedBy);
-        if (id) assert.equal(handoffs[0].id, id);
-        id = handoffs[0].id;
-        assert.equal(saved.messages.filter(entry => entry.taskId === taskId && entry.text.startsWith('需求 v1 已指派')).length, 1);
       }
+      const saved = await api(member, 'workspace');
+      const handoffs = saved.tasks.find(task => task.id === taskId).handoffs;
+      assert.equal(handoffs.length, 1);
+      assert.equal(handoffs[0].claimedBy, 'github-14');
+      assert.ok(handoffs[0].claimedAt);
+      assert.ok(handoffs[0].assignedBy);
+      if (id) assert.equal(handoffs[0].id, id);
+      id = handoffs[0].id;
+      assert.equal(saved.messages.filter(entry => entry.taskId === taskId && entry.text.startsWith('需求 v1 已指派')).length, 1);
       assert.equal((await api(member, 'cloud/submit', task)).id, id);
       await api(member, 'cloud/claim', task, 403);
       const { prompt } = await api(executor, 'cloud/claim', task);

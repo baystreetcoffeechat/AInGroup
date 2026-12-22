@@ -55,7 +55,7 @@ function taskStatus(task) {
     if (item?.pr && task.reviews.some(review => review.handoff === item.id && review.sha === item.pr.sha)) return ['待审查', 'good'];
     if (item?.test) return [cloudTest[item.test.status], item.test.status === 'passed' ? 'good' : item.test.status === 'failed' ? 'bad' : 'busy'];
     if (item?.claimedBy && state.members.some(member => member.id === item.claimedBy && member.active)) return ['等待 Codex PR', 'busy'];
-    if (item) return ['待领取', 'busy'];
+    if (item) return ['等待执行负责人', 'busy'];
     return task.version ? ['待提交', ''] : ['待确认', ''];
   }
   const jobs = state.jobs.filter(job => job.taskId === task.id);
@@ -153,7 +153,7 @@ function render() {
   document.querySelector('[data-action="new"]').hidden = cloudMode() && isExecutor();
   $('me').innerHTML = `${avatar(me)} <strong>${esc(displayName(me))}</strong>`;
   if (lastChannel !== selected || lastMessage !== latest || !timeline.innerHTML) {
-    timeline.innerHTML = `${!task ? `<div class="intro"><span class="project-icon" aria-hidden="true">#</span><h2>项目群聊</h2><p>${cloudMode() ? '成员在群里确认需求、提交任务和发起审查。执行负责人领取后交给 Codex Cloud。' : '在这里讨论需求和查看任务进展。每位成员都可以创建任务、调用 Codex 并发起审查。'}</p></div>` : ''}
+    timeline.innerHTML = `${!task ? `<div class="intro"><span class="project-icon" aria-hidden="true">#</span><h2>项目群聊</h2><p>${cloudMode() ? '成员在群里确认需求、提交任务和发起审查。任务提交后会自动指派给执行负责人。' : '在这里讨论需求和查看任务进展。每位成员都可以创建任务、调用 Codex 并发起审查。'}</p></div>` : ''}
     ${messages.map(message => `<article class="message">${avatar(message.actor)}<div><header><strong>${esc(displayName(message.actor))}</strong><time datetime="${esc(message.at)}">${clock.format(new Date(message.at))}</time></header><p>${esc(message.text)}</p>${message.link ? button('task', '打开任务 →', { id: message.link, link: true }) : ''}</div></article>`).join('')}
     ${task && !messages.length ? '<p class="empty">任务讨论从这里开始。</p>' : ''}`;
     if (atEnd || lastChannel !== selected) timeline.scrollTop = timeline.scrollHeight;
@@ -238,9 +238,10 @@ function openContextPreview(preview, submit, mention = false) {
     return;
   }
   openDialog('派工预览', `<p>预计 ${preview.tokenCount.toLocaleString('zh-CN')} / ${budget} token · 包含 ${preview.included} 条近期消息${preview.omitted ? `，另有 ${preview.omitted} 条未纳入` : ''}</p>
+    ${mention ? '' : `<p class="small">${preview.executorLogin ? `提交后指派给 @${esc(preview.executorLogin)}` : '添加执行负责人后会自动指派。'}</p>`}
     <pre aria-label="Codex 任务说明">${esc(preview.prompt)}</pre>`, () => submit({
       previewRevision: preview.revision, discussionThrough: preview.discussionThrough
-    }), mention ? '发送并指派' : '提交到执行队列');
+    }), mention ? '发送并指派' : preview.executorLogin ? '提交并指派' : '提交任务');
 }
 
 function jobRequest(task, type, extras = {}) {

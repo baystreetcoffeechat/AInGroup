@@ -119,6 +119,31 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
     state.messages.push({ id: randomUUID(), actor, text, taskId, link, at: now(), event: event || undefined });
   }
 
+  function currentHandoff(task) {
+    return task.handoffs?.findLast(item => item.version === task.version);
+  }
+
+  function activeExecutor() {
+    return members.find(member => member.active && member.role === 'executor');
+  }
+
+  function assignHandoff(task, item, executor, actor) {
+    item.claimedBy = executor.id;
+    item.claimedAt ??= now();
+    item.assignedBy = actor;
+    message('system', `需求 v${task.version} 已指派给 @${executor.login}，等待在 Codex Cloud 执行。`, task.id);
+    message('system', `「${task.title}」已指派给 @${executor.login}。`, null, task.id);
+  }
+
+  function assignWaitingHandoffs() {
+    const executor = cloud && activeExecutor();
+    if (!executor) return;
+    for (const task of state.tasks) {
+      const item = currentHandoff(task);
+      if (item && !item.claimedBy && !item.pr) assignHandoff(task, item, executor, item.submittedBy);
+    }
+  }
+
   function view() {
     return {
       revision: state.revision,
@@ -174,6 +199,7 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
     job.finished = now();
     job.error = '执行服务已重启，工作区已保留。请检查后重试。';
   }
+  assignWaitingHandoffs();
   try { await save(); }
   catch (error) { await store.close(); throw error; }
 
@@ -400,7 +426,6 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
   }
 
   const reviewsInProgress = new Set();
-  const currentHandoff = task => task.handoffs?.findLast(item => item.version === task.version);
   const canReviewPR = item => item?.pr?.state === 'open' && !item.pr.draft && item.test?.status === 'passed';
   let cloudSync;
 
@@ -496,6 +521,7 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
       } else {
         members.push({ ...profile, active: true, role });
       }
+      if (role === 'executor') assignWaitingHandoffs();
       return {};
     }
     if (path === '/api/messages') {
@@ -504,7 +530,8 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
       let executor;
       if (cloud && task && user.role !== 'executor') {
         const handles = new Set(Array.from(text.matchAll(mentions), match => match[1].toLowerCase()));
-        executor = members.find(member => member.active && member.role === 'executor' && handles.has(member.login?.toLowerCase()));
+        const candidate = activeExecutor();
+        if (candidate && handles.has(candidate.login.toLowerCase())) executor = candidate;
       }
       const prior = task && currentHandoff(task);
       const alreadyAssigned = prior?.pr || (prior?.claimedBy && members.some(member => member.id === prior.claimedBy && member.active));
@@ -522,11 +549,7 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
       message(user.id, text, task.id);
       const item = prior || createHandoff(task, user, id, preview.prompt);
       item.prompt = preview.prompt;
-      item.claimedBy = executor.id;
-      item.claimedAt ??= now();
-      item.assignedBy = user.id;
-      message('system', `需求 v${task.version} 已指派给 @${executor.login}，等待在 Codex Cloud 执行。`, task.id);
-      message('system', `「${task.title}」已指派给 @${executor.login}。`, null, task.id);
+      assignHandoff(task, item, executor, user.id);
       return { assignment: 'assigned' };
     }
     if (path === '/api/tasks') {
@@ -565,17 +588,22 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
       if (path === '/api/cloud/preview') {
         if (user.role === 'executor') throw new RequestError(403, '由项目成员提交需求。');
         if (item) throw new RequestError(409, '此版本已提交执行。');
-        return contextPreview(task, `${task.id}-v${task.version}`);
+        const executor = activeExecutor();
+        return { ...contextPreview(task, `${task.id}-v${task.version}`, { executor }), executorLogin: executor?.login };
       }
       if (path === '/api/cloud/submit') {
         if (user.role === 'executor') throw new RequestError(403, '由项目成员提交需求。');
         if (item) return { id: item.id };
         const id = `${task.id}-v${task.version}`;
-        const preview = contextPreview(task, id, { through: previewThrough(body) });
+        const executor = activeExecutor();
+        const preview = contextPreview(task, id, { executor, through: previewThrough(body) });
         requirePreview(preview, body.previewRevision);
-        createHandoff(task, user, id, preview.prompt);
-        message(user.id, `已提交需求 v${task.version}，等待执行负责人领取。`, task.id, null, true);
-        message(user.id, `「${task.title}」等待执行负责人领取。`, null, task.id);
+        const submitted = createHandoff(task, user, id, preview.prompt);
+        if (executor) assignHandoff(task, submitted, executor, user.id);
+        else {
+          message(user.id, `已提交需求 v${task.version}，添加执行负责人后会自动指派。`, task.id, null, true);
+          message(user.id, `「${task.title}」等待添加执行负责人。`, null, task.id);
+        }
         return { id };
       }
       if (!item) throw new RequestError(409, '请先把此版本提交到执行队列。');
