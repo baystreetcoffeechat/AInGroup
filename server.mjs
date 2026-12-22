@@ -17,6 +17,7 @@ const now = () => new Date().toISOString();
 const active = job => ['queued', 'running', 'stopping'].includes(job.status);
 const jobNames = { ask: '向 Codex 提问', code: '派 Codex 实现', test: '运行测试' };
 const cookieAge = 7 * 24 * 60 * 60;
+const mentions = /(?<![A-Za-z0-9_.@-])@([A-Za-z0-9][A-Za-z0-9-]*)(?![A-Za-z0-9_-]|\.[A-Za-z0-9])/g;
 
 class RequestError extends Error {
   constructor(status, message) { super(message); this.status = status; }
@@ -402,6 +403,25 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
   const canReviewPR = item => item?.pr?.state === 'open' && !item.pr.draft && item.test?.status === 'passed';
   let cloudSync;
 
+  function handoffPrompt(task, id) {
+    const context = state.messages.filter(entry => entry.taskId === task.id && entry.actor.startsWith('github-'))
+      .slice(-20).map(entry => entry.text).join('\n\n');
+    return [
+      `仓库：${cloud.repo}`, `任务：APP-${task.number} ${task.title} · 需求 v${task.version}`,
+      `已确认的验收条件（以此为准）：\n${task.requirement}`,
+      context && `群聊上下文：\n${context}`,
+      '请实现需求并提交一个面向默认分支的 GitHub PR。在 PR 正文中保留下面这行，并确认 PR 已创建。',
+      markerFor(id)
+    ].filter(Boolean).join('\n\n');
+  }
+
+  function createHandoff(task, user) {
+    const id = randomUUID();
+    const item = { id, version: task.version, submittedBy: user.id, submittedAt: now(), prompt: handoffPrompt(task, id) };
+    (task.handoffs ??= []).push(item);
+    return item;
+  }
+
   function applySnapshot(task, item, result) {
     if (currentHandoff(task) !== item) return false;
     const prChanged = JSON.stringify(item.pr) !== JSON.stringify(result.pr);
@@ -463,9 +483,25 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
       return {};
     }
     if (path === '/api/messages') {
-      if (body.taskId) taskFor(body.taskId);
-      message(user.id, required(body.text, 4_000, '消息'), body.taskId || null);
-      return {};
+      const task = body.taskId ? taskFor(body.taskId) : null;
+      const text = required(body.text, 4_000, '消息');
+      message(user.id, text, task?.id || null);
+      if (!cloud || !task || user.role === 'executor') return {};
+      const handles = new Set(Array.from(text.matchAll(mentions), match => match[1].toLowerCase()));
+      const executor = members.find(member => member.active && member.role === 'executor' && handles.has(member.login?.toLowerCase()));
+      if (!executor) return {};
+      if (!task.version) return { assignment: 'unconfirmed' };
+      const prior = currentHandoff(task);
+      if (prior?.pr || members.some(member => member.id === prior?.claimedBy && member.active)) return { assignment: 'already-assigned' };
+
+      const item = prior || createHandoff(task, user);
+      if (prior) item.prompt = handoffPrompt(task, item.id);
+      item.claimedBy = executor.id;
+      item.claimedAt ??= now();
+      item.assignedBy = user.id;
+      message('system', `需求 v${task.version} 已指派给 @${executor.login}，等待在 Codex Cloud 执行。`, task.id);
+      message('system', `「${task.title}」已指派给 @${executor.login}。`, null, task.id);
+      return { assignment: 'assigned' };
     }
     if (path === '/api/tasks') {
       if (cloud && user.role === 'executor') throw new RequestError(403, '由项目成员创建任务。');
@@ -493,17 +529,7 @@ export async function start({ data = defaultData, host = '127.0.0.1', port = 431
       if (path === '/api/cloud/submit') {
         if (user.role === 'executor') throw new RequestError(403, '由项目成员提交需求。');
         if (item) return { id: item.id };
-        const id = randomUUID();
-        const context = state.messages.filter(entry => entry.taskId === task.id && entry.actor.startsWith('github-'))
-          .slice(-20).map(entry => entry.text).join('\n\n');
-        const prompt = [
-          `仓库：${cloud.repo}`, `任务：APP-${task.number} ${task.title} · 需求 v${task.version}`,
-          `已确认的验收条件（以此为准）：\n${task.requirement}`,
-          context && `群聊上下文：\n${context}`,
-          '请实现需求并提交一个面向默认分支的 GitHub PR。在 PR 正文中保留下面这行，并确认 PR 已创建。',
-          markerFor(id)
-        ].filter(Boolean).join('\n\n');
-        (task.handoffs ??= []).push({ id, version: task.version, submittedBy: user.id, submittedAt: now(), prompt });
+        const { id } = createHandoff(task, user);
         message(user.id, `已提交需求 v${task.version}，等待执行负责人领取。`, task.id);
         message(user.id, `「${task.title}」等待执行负责人领取。`, null, task.id);
         return { id };

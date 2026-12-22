@@ -76,7 +76,7 @@ function cloudDetails(task) {
   return `<section><h3>Codex Cloud 执行</h3>
     ${!state.syncReady ? '<p class="small">GitHub 同步尚待配置。</p>' : ''}
     ${item?.submittedBy ? `<p class="small">${esc(displayName(item.submittedBy))} 提交了需求 v${item.version}</p>` : ''}
-    ${item?.claimedBy ? `<p class="small">${esc(displayName(item.claimedBy))} 已领取</p>` : ''}
+    ${item?.claimedBy ? `<p class="small">${item.assignedBy ? `已指派给 ${esc(displayName(item.claimedBy))}` : `${esc(displayName(item.claimedBy))} 已领取`}</p>` : ''}
     <div class="detail-actions">
       ${!item && !isExecutor() ? button('submit-cloud', '提交到执行队列', { primary: true, disabled: !task.version }) : ''}
       ${item && !pr && isExecutor() ? button('claim-cloud', item.claimedBy === me ? '查看 Codex 任务说明' : '领取任务', { primary: true }) : ''}
@@ -159,7 +159,9 @@ function render() {
     lastMessage = latest;
   }
   $('details').innerHTML = details(task);
-  $('message').placeholder = task ? '回复任务讨论…' : '发给项目群…';
+  const executor = task?.version && cloudMode() && !isExecutor() && !handoffFor(task)?.claimedBy
+    ? state.members.find(member => member.active && member.role === 'executor') : null;
+  $('message').placeholder = executor ? `回复任务讨论，或 @${executor.login} 指派` : task ? '回复任务讨论…' : '发给项目群…';
   $('composer-context').textContent = task ? `APP-${task.number} 任务讨论` : '群聊消息';
   $('ask').hidden = !task || cloudMode();
   $('ask').disabled = !state.codexReady;
@@ -249,9 +251,10 @@ $('composer').addEventListener('submit', async event => {
   const text = $('message').value;
   submit.disabled = true;
   try {
-    await api('messages', { text, taskId: activeTask()?.id });
+    const { assignment } = await api('messages', { text, taskId: activeTask()?.id });
     if ($('message').value === text) $('message').value = '';
     $('message').focus();
+    if (assignment === 'unconfirmed') notify('消息已发送。确认需求后，再 @ 执行负责人指派。');
   } catch (error) { notify(error.message); }
   finally { submit.disabled = false; }
 });

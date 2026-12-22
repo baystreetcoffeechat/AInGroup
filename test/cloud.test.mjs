@@ -5,9 +5,9 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { start } from '../server.mjs';
 
-test('three teammates submit, a fourth claims, and GitHub evidence is synchronized by commit', async () => {
+test('three teammates assign or queue work for a fourth and GitHub evidence is synchronized by commit', async () => {
   const data = mkdtempSync(join(tmpdir(), 'aingroup-cloud-'));
-  const profiles = ['owner', 'alex', 'sam', 'executor', 'visitor'].map((login, i) => ({ login, id: i + 11, type: 'User' }));
+  const profiles = ['owner', 'alex', 'sam', 'baystreetcoffeechat', 'visitor'].map((login, i) => ({ login, id: i + 11, type: 'User' }));
   const oauth = async (url, options) => {
     if (url.endsWith('access_token')) return Response.json({ access_token: options.body.get('code') });
     const login = url.endsWith('/user') ? options.headers.authorization.slice(7) : url.split('/').at(-1);
@@ -51,22 +51,45 @@ test('three teammates submit, a fourth claims, and GitHub evidence is synchroniz
     const owner = await login('owner');
     for (const name of ['alex', 'sam']) await api(owner, 'members/invite', { login: name });
     await api(owner, 'members/invite', { login: 'visitor' }, 409);
-    await api(owner, 'members/invite', { login: 'executor', role: 'executor' });
+    await api(owner, 'members/invite', { login: 'baystreetcoffeechat', role: 'executor' });
     await api(owner, 'members/invite', { login: 'visitor', role: 'executor' }, 409);
-    const executor = await login('executor');
+    const executor = await login('baystreetcoffeechat');
     const teammates = [owner, await login('alex'), await login('sam')];
     for (const [index, member] of teammates.entries()) {
       const { id: taskId } = await api(member, 'tasks', { title: `App ${index}`, draft: 'Initial' });
       await api(member, 'messages', { taskId, text: 'Context from teammate' });
+      const mention = { taskId, text: '请@BayStreetCoffeeChat，优先完成这个需求。' };
+      if (!index) assert.equal((await api(member, 'messages', mention)).assignment, 'unconfirmed');
       await api(member, 'confirm', { taskId, version: 0, requirement: 'Confirmed requirement' });
       const task = { taskId, version: 1 };
       await api(member, 'cloud/claim', task, 409);
-      const { id } = await api(member, 'cloud/submit', task);
+      let id;
+      if (index) ({ id } = await api(member, 'cloud/submit', task));
+      if (!index) {
+        assert.deepEqual(await api(member, 'messages', { text: '@baystreetcoffeechat' }), {});
+        assert.deepEqual(await api(member, 'messages', { taskId, text: 'a@baystreetcoffeechat.test 和 @baystreetcoffeechat-other' }), {});
+        assert.deepEqual(await api(executor, 'messages', mention), {});
+        await api(executor, 'cloud/claim', task, 409);
+      }
+      if (index < 2) {
+        const results = await Promise.all(teammates.slice(0, 2).map(session => api(session, 'messages', mention)));
+        assert.deepEqual(results.map(result => result.assignment).sort(), ['already-assigned', 'assigned']);
+        const saved = await api(member, 'workspace');
+        const handoffs = saved.tasks.find(task => task.id === taskId).handoffs;
+        assert.equal(handoffs.length, 1);
+        assert.equal(handoffs[0].claimedBy, 'github-14');
+        assert.ok(handoffs[0].claimedAt);
+        assert.ok(handoffs[0].assignedBy);
+        if (id) assert.equal(handoffs[0].id, id);
+        id = handoffs[0].id;
+        assert.equal(saved.messages.filter(entry => entry.taskId === taskId && entry.text.startsWith('需求 v1 已指派')).length, 1);
+      }
       assert.equal((await api(member, 'cloud/submit', task)).id, id);
       await api(member, 'cloud/claim', task, 403);
       const { prompt } = await api(executor, 'cloud/claim', task);
       assert.match(prompt, /Confirmed requirement/);
       assert.match(prompt, /Context from teammate/);
+      if (index < 2) assert.ok(prompt.includes(mention.text));
       assert.ok(prompt.includes(`AInGroup-Task: ${id}`));
       const workspace = await api(member, 'workspace');
       assert.equal(workspace.members.length, 4);
